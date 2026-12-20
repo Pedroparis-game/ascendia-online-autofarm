@@ -1,4 +1,4 @@
-# Ascendia Hub v7 (Ascendia Online, Roblox)
+# Ascendia Hub v8 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,23 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v8 (não voltava para pegar missão)
+
+**O que o vídeo da v7 mostrou (analisei só quadros extraídos do vídeo):** os golpes agora acertam (números de dano, XP subindo de 318 para 357, "+5/+12 EXP Obtained", drops). Mas aparecia o aviso **"Slime Splatter complete / Your chest (in combat)"** várias vezes, e o contador perto do XP seguia subindo ("Boar: 8/0" até "Boar: 34/0"). A leitura mais provável: a quest completa **fica na lista** até a recompensa (um baú) sair, e o baú só sai **fora de combate**. O hub nunca saía da luta, então as vagas ficavam ocupadas e ele não voltava ao quadro.
+
+**O que mudou:**
+- **Ciclo de entrega novo.** Quando uma quest do jogo completa e não some sozinha em 2 s, o hub **para de lutar, vai até o quadro** (lugar seguro e onde se pega a próxima), espera o baú aparecer (até 30 s), **abre o baú** e logo pega as melhores quests de novo. Abre só baús **seus** (atributo de dono). O baú é aberto pelo canal do próprio jogo (`QuestChest`) e, se não der, pelo ProximityPrompt do baú.
+- **Sem travar se o baú não vier.** Depois do tempo limite, ele tenta os botões de entrega do quadro pela tela. Se ainda assim não sair, deixa aquela quest de lado por 2 min, avisa na tela e volta a farmar.
+- **Baú pronto tem prioridade:** se aparecer um baú seu durante o farm, ele abre antes de voltar a lutar.
+- **Quadro vazio:** mostra em quantos segundos o quadro renova, e volta quando renova.
+- **Rodízio de quests:** uma quest aberta parada há 90 s (mob mais longe, sempre trocado pelo mais perto) vira prioridade até andar.
+- **Viagens:** o tempo máximo agora depende da distância (antes era fixo em 30 s e viagens longas falhavam). Se ficar 6 s sem chegar mais perto, sobe 12 st e tenta de novo; depois de 3 vezes, desiste daquele destino.
+- **Vida baixa:** sai de perto dos mobs (vai ao quadro ou sobe 20 st) antes de esperar a vida voltar, e desiste da espera depois de 90 s.
+- **Morte:** solta o voo na hora, mostra "Morreu: esperando renascer", e no personagem novo espera 2,5 s e volta ao farm.
+- **Anti-travamento:** erros no passo do farm não derrubam mais o loop. Um vigia reinicia o farm se ele ficar 120 s sem nenhum sinal de vida.
+- **Aba Quest > Recompensa (baú da quest):** liga/desliga os baús, tempo de espera, tempo para tentar de novo, rodízio, baús abertos e o último erro. Tem os botões **Abrir baú agora** e **Tentar entregar as completas de novo**. Na aba Config > Segurança: espera máxima de vida e anti-travamento.
+- Simulação: **110 de 110 testes passaram em 14 execuções seguidas** (detalhes em "Testes").
 
 ## Novidades da v7 (M1 não batia)
 
@@ -70,11 +87,11 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 | Aba | Configurações |
 |---|---|
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
-| Quest | Quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro |
+| Quest | Quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
 | Combate | **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
 | Movimento | Voar ou andar, velocidade do voo, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |
-| Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |
+| Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**, **espera máxima de vida**, **anti-travamento**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |
 
 ## Testes feitos antes da entrega
 
@@ -96,9 +113,21 @@ Resultado: **84 de 84 testes passaram em 12 execuções seguidas**. Destaques do
 - **Sem o gancho**, de cima errava, como na v5 no jogo. O hub passou sozinho a bater de lado (v4) e voltou a acertar (21 a 36 golpes em 1 minuto), sem marcar o ataque como quebrado.
 - Os testes antigos pela tela continuam passando: 3 melhores ofertas, 17 a 18 quests, altura automática, calibração, XP/h, mob disputado, parar por tempo e por mortes, modo leve e migração de perfil.
 
-`luau-compile` passou e `luau-analyze` não deu avisos (fora as globais do executor).
+Na v8 entraram mais testes no mundo simulado:
+- **Modo baú:** a quest completa fica na lista (o número continua subindo, como no vídeo) e o baú só aparece depois de 5 s sem bater e sem apanhar; o pedido de abrir só vale perto do baú e 2 s depois de ele aparecer; há um baú de outro jogador perto do quadro. Em 4 minutos o hub abriu os baús, entregou as quests, voltou ao quadro e pegou quests novas; nenhuma quest completa esperou 50 s ou mais, e ele **nunca pediu o baú do outro jogador**.
+- **Baú que nunca aparece:** o hub não travou, deixou a quest de lado, avisou e continuou matando. Quando o baú voltou a aparecer, abriu.
+- **Quadro vazio:** mostrou "renova em Ns" e pegou quests de novo quando o quadro renovou.
+- **Preso** (servidor puxando o personagem de volta): subiu, tentou de novo e desistiu dentro do tempo limite da viagem.
+- **Morte:** soltou o voo, mostrou o status e voltou a matar quando a vida voltou.
+- **Travamento:** uma chamada que nunca volta trava o loop; o vigia reiniciou o farm uma vez e ele voltou a matar.
+- O mundo simulado também foi corrigido: os mobs renasciam 6 st mais longe a cada abate e, em testes longos, saíam do mapa.
 
-**O que a simulação NÃO prova:** ela não é o Roblox, e os sistemas do jogo nela são imitações escritas a partir do script público. **Nada foi testado dentro do jogo.** Não se sabe ainda:
+`luau-compile` passou (código de saída 0). O `luau-analyze` só reclama das globais do executor e diz que a função da interface é grande demais para checar os tipos (é só um limite do verificador, o código compila e roda na simulação).
+
+**O que a simulação NÃO prova:** ela não é o Roblox, e os sistemas do jogo nela são imitações escritas a partir do script público. **Nada da v8 foi testado dentro do jogo.** Não se sabe ainda:
+- se o baú da quest aparece mesmo fora de combate, onde aparece e quanto tempo leva (o hub espera até 30 s, ajustável);
+- se `workspace.QuestChests`, os atributos do baú (`OwnerUserId`, `ChestId`, `SpawnedAt`, `RevealOnLook`) e o canal `QuestChest` existem nesta versão do jogo (vieram do script público, não medi);
+- se a quest completa sai da lista quando o baú é aberto;
 - se o seu executor consegue usar `require` nos módulos do jogo (a aba Combate > "Sistema do jogo" mostra isso);
 - se o servidor aceita golpes com o alcance do gancho (12 st por padrão);
 - se o jogo deixa 3 quests (foi o que você disse; pelo sistema do jogo, o hub usa o limite que o próprio jogo informa);

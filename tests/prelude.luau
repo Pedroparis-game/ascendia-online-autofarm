@@ -114,6 +114,11 @@ function task.wait(t)
     coroutine.yield()
     return SIM.time - start
 end
+function task.cancel(co)
+    for i = #SIM.threads, 1, -1 do if SIM.threads[i].co == co then table.remove(SIM.threads, i) end end
+    if coroutine.status(co) == "suspended" then coroutine.close(co) end
+    SIM.cancelled = (SIM.cancelled or 0) + 1
+end
 function task.delay(t, f, ...)
     local args = table.pack(...)
     task.spawn(function() task.wait(t); f(table.unpack(args, 1, args.n)) end)

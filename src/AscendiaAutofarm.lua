@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v7 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v8 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 7,
+    Version = 8,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -79,6 +79,11 @@ local DEFAULT_CONFIG = {
         MaxActive = 3,                -- quests ao mesmo tempo (informado pelo usuario: o jogo deixa ate 3)
         Choose = "XpPerKill",         -- XpPerKill | MostXp | Fastest | Nearest
         TurnInEvery = { mean = 180, sd = 40, min = 90, max = 300 },
+        CollectChests = true, -- abre os baus de recompensa das quests (o jogo so entrega fora de combate)
+        ChestWait = 30,       -- s esperando o bau aparecer depois de sair da luta
+        StuckRetry = 120,     -- s ate tentar de novo uma quest completa que nao soltou bau
+        DoneGrace = 2,        -- s que uma quest completa pode sumir sozinha antes de ir entregar
+        FocusAfter = 90,      -- s sem progresso numa quest aberta -> vai atras do mob dela (0 = desliga)
     },
     Floor = {
         AutoEnabled = false,
@@ -117,6 +122,8 @@ local DEFAULT_CONFIG = {
         RemoteBudgetPerSec = 8,
         StopAfterMin = 0,  -- para o farm sozinho apos N minutos (0 = nunca)
         MaxDeaths = 3,     -- mortes em 5 min que fazem o farm parar (0 = nunca)
+        RestTimeout = 90,  -- s maximos esperando a vida voltar (depois segue, para nao travar)
+        Watchdog = 120,    -- s sem progresso no farm -> reinicia o loop (anti-travamento)
     },
     Perf = { LowGraphics = false, FpsCap = 30 },
     Native = {
@@ -185,6 +192,10 @@ if env.__AscendiaFarm and env.__AscendiaFarm.Unload then pcall(env.__AscendiaFar
 
 local State = {
     running = true,
+    doneStuck = {},   -- id da quest completa sem bau -> ate quando ignorar
+    chestsOpened = 0,
+    loopBeat = 0,     -- ultimo "batimento" do farmLoop (anti-travamento)
+    loopRestarts = 0,
     farming = false,
     status = "Parado",
     kills = 0,
@@ -326,6 +337,8 @@ function QuestMachine.decide(o)
     if o.lowHealth then return "REST", "vida baixa" end
     if o.playerNear then return "WAIT", "jogador por perto" end
     if o.breakDue then return "BREAK", "pausa humana" end
+    -- bau de recompensa da quest (do jogador) pronto: abre antes de qualquer luta
+    if o.chestReady then return "CLAIM", "bau da quest pronto" end
     local quests = o.quests or (o.progress and { o.progress }) or {}
     local anyComplete, open = false, 0
     for _, q in ipairs(quests) do
@@ -528,6 +541,7 @@ local function loadProfile(name)
         if data.Version == 4 and type(data.Safety) == "table" then data.Safety.RemoteBudgetPerSec = nil end
         data.Version = 7
     end
+    if data.Version == 7 then data.Version = 8 end -- v7 -> v8: so campos novos (baus, tempos limite)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1088,6 +1102,7 @@ local function farmAlive() return State.running and State.farming end
 local function waitWhile(seconds, alive)
     local t0 = os.clock()
     while os.clock() - t0 < seconds do
+        State.loopBeat = os.clock()
         if not alive() then return false end
         task.wait(0.1)
     end
@@ -1288,17 +1303,47 @@ end
 
 -- Farm ligado e vida abaixo do limite: interrompe viagens para ir descansar.
 local function farmLowHealth(hum)
-    return State.farming and hum ~= nil and healthPercent(hum) < CONFIG.Safety.LowHealthPercent
+    return State.farming and not State.resting and hum ~= nil and healthPercent(hum) < CONFIG.Safety.LowHealthPercent
+        and os.clock() >= (State.restSkipUntil or 0)
+end
+
+local Flow = {} -- funcoes do ciclo (tabela para nao estourar o limite de 200 locais)
+
+-- Tempo maximo de uma viagem: proporcional a distancia (viagens longas nao estouram mais o limite fixo). Pura.
+function Flow.travelLimit(dist, speed)
+    return math.max(20, dist / math.max(speed or 1, 1) * 1.6 + 10)
 end
 
 local function flyTo(pos, within, alive)
     flySetGoal(pos)
     local t0 = os.clock()
+    local _, _, r0 = getCharacter()
+    local limit = r0 and Flow.travelLimit((r0.Position - pos).Magnitude, Fly.speed) or 30
+    local bestD, bestAt, nudges = math.huge, os.clock(), 0
     while alive() and Fly.active do
         local _, hum, root = getCharacter()
         if not root or farmLowHealth(hum) then return false end
-        if (root.Position - pos).Magnitude <= within or Fly.arrived then return true end
-        if os.clock() - t0 > 30 then return false end
+        State.loopBeat = os.clock()
+        local d = (root.Position - pos).Magnitude
+        if d <= within or Fly.arrived then return true end
+        if d < bestD - 2 then
+            bestD, bestAt = d, os.clock()
+        elseif os.clock() - bestAt > 6 then
+            -- sem chegar mais perto ha 6 s (preso ou puxado de volta): sobe um pouco e tenta de novo
+            nudges += 1
+            State.stuckCount = (State.stuckCount or 0) + 1
+            if nudges > 3 then
+                State.status = "Preso no caminho: desisti deste destino"
+                return false
+            end
+            State.status = ("Preso no caminho: subindo e tentando de novo (%d/3)"):format(nudges)
+            flySetGoal(root.Position + Vector3.new(0, 12, 0))
+            local t1 = os.clock()
+            while alive() and Fly.active and os.clock() - t1 < 1.5 do task.wait(0.05) end
+            flySetGoal(pos)
+            bestAt = os.clock()
+        end
+        if os.clock() - t0 > limit then State.status = "Viagem demorou demais: tentando outra coisa"; return false end
         task.wait(0.05)
     end
     return false
@@ -1344,6 +1389,7 @@ local function approachMob(hum, root, mobRoot)
         flySetFollow(mobRoot, root.Position)
         local t0 = os.clock()
         while farmAlive() and Fly.active and mobRoot.Parent do
+            State.loopBeat = os.clock()
             if farmLowHealth(hum) then return false end
             if (mobRoot.Position - root.Position).Magnitude <= attackRange() then return true end
             if os.clock() - t0 > 20 then return false end
@@ -1631,11 +1677,14 @@ function Native.init()
     if q and net and type(net.RegisterRequestEvent) == "function" then
         local ok, req = pcall(function() return net:RegisterRequestEvent("Quests", { timeout = 8 }) end)
         if ok and type(req) == "table" and type(req.Request) == "function" then Native.QuestReq = req end
+        -- bau de recompensa: quest completa vira um bau do jogador em workspace.QuestChests (visto no script publico)
+        local okC, creq = pcall(function() return net:RegisterRequestEvent("QuestChest", { timeout = 10 }) end)
+        if okC and type(creq) == "table" and type(creq.Request) == "function" then Native.ChestReq = creq end
     end
     Native.questsOk = Native.QuestReq ~= nil and type(q.Definitions) == "table" and type(q.Offers) == "function"
         and type(q.Window) == "function" and type(q.Boards) == "table"
-    Native.status = ("ataque do jogo: %s | quests do jogo: %s"):format(Native.ok and "ok" or "nao achado",
-        Native.questsOk and "ok" or "nao achado")
+    Native.status = ("ataque do jogo: %s | quests do jogo: %s | bau: %s"):format(Native.ok and "ok" or "nao achado",
+        Native.questsOk and "ok" or "nao achado", Native.ChestReq and "ok" or "nao achado")
 end
 
 -- Hitbox do golpe: a consulta normal e uma caixa na frente do personagem. Com o gancho ligado, vira um
@@ -1804,9 +1853,10 @@ function Native.offers()
 end
 
 -- Pedido ao servidor pelo canal do proprio jogo; espera a resposta (Promise) ate 'timeout'.
-function Native.questRequest(data, timeout)
+function Native.request(req, data, timeout)
     local done, reply = false, nil
-    local ok, promise = pcall(function() return Native.QuestReq:Request(data) end)
+    if not req then return { ok = false, message = "canal do jogo nao achado" } end
+    local ok, promise = pcall(function() return req:Request(data) end)
     if not ok then return { ok = false, message = tostring(promise) } end
     if type(promise) == "table" and type(promise.andThen) == "function" then
         pcall(function()
@@ -1817,8 +1867,44 @@ function Native.questRequest(data, timeout)
         done, reply = true, promise
     end
     local t0 = os.clock()
-    while not done and os.clock() - t0 < (timeout or 8) do task.wait(0.1) end
+    while not done and os.clock() - t0 < (timeout or 8) do State.loopBeat = os.clock(); task.wait(0.1) end
     return reply
+end
+function Native.questRequest(data, timeout) return Native.request(Native.QuestReq, data, timeout) end
+
+-- Baus de quest do jogador ainda fechados: { model, id, part, reveal }.
+-- Atributos (do script publico, nao medidos): OwnerUserId, ChestId, OpenedAt, Gone, SpawnedAt, RevealOnLook, RevealedAt.
+function Native.chests()
+    local folder = workspace:FindFirstChild("QuestChests")
+    local out = {}
+    if not folder then return out end
+    for _, m in ipairs(folder:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("OwnerUserId") == LocalPlayer.UserId and m:GetAttribute("OpenedAt") == nil
+            and not m:GetAttribute("Gone") and (Native.chestBackoff[m] or 0) <= os.clock() then
+            local part = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                table.insert(out, { model = m, id = m:GetAttribute("ChestId"), part = part,
+                    reveal = m:GetAttribute("RevealOnLook") == true and m:GetAttribute("RevealedAt") == nil,
+                    spawnedAt = tonumber(m:GetAttribute("SpawnedAt")) or 0 })
+            end
+        end
+    end
+    return out
+end
+Native.chestBackoff = setmetatable({}, { __mode = "k" })
+
+-- Segundos ate o quadro renovar as ofertas (Quests.SecondsLeft, visto no script publico), ou nil.
+function Native.boardRefreshIn()
+    local Q = Native.Quests
+    if not Q or type(Q.SecondsLeft) ~= "function" then return nil end
+    local ok, v = pcall(Q.SecondsLeft, workspace:GetServerTimeNow())
+    v = ok and tonumber(v) or nil
+    return (v and v >= 0 and v < 86400) and v or nil
+end
+
+function Native.chestReach()
+    local r = Native.Quests and tonumber(Native.Quests.ChestReach)
+    return (r and r > 2) and r or 10
 end
 
 -- Pontos de spawn por tipo de mob (ReplicatedStorage.QuestAreas.<Mob>.<Vector3Value>), se existirem.
@@ -2219,7 +2305,8 @@ local function nativeTakeQuests(alive)
     local offers = Native.offers()
     if #offers == 0 then
         State.boardFull, State.boardFullAt = true, os.clock()
-        State.status = "Nenhuma quest de matar disponivel agora"
+        local secs = Native.boardRefreshIn() or -1
+        State.status = "Quadro sem quest de matar nova agora" .. (secs >= 0 and (" (renova em %ds)"):format(math.ceil(secs)) or "")
         return true
     end
     local ranked = QuestMachine.rankOffers(offers, CONFIG.Quest.Choose, mobDistance)
@@ -2254,6 +2341,124 @@ local function nativeTakeQuests(alive)
     State.questAccepted = State.questAccepted or took > 0
     State.nextQuestCheck = 0
     return took > 0
+end
+
+
+-- Ponto do quadro mais perto deste floor: lugar seguro para sair da luta e onde se pega a proxima quest.
+function Flow.nearestBoardPoint(myPos)
+    local Q = Native.Quests
+    if not Q or type(Q.BoardModels) ~= "function" then return nil end
+    local ok, models = pcall(Q.BoardModels)
+    if not ok or type(models) ~= "table" then return nil end
+    local best, bd
+    for id, m in pairs(models) do
+        local b = type(Q.Boards) == "table" and Q.Boards[id]
+        if not b or (b.Floor or 1) == (Q.Floor or 1) then
+            local p = boardPoint(m)
+            if p and (not bd or (p - myPos).Magnitude < bd) then best, bd = p, (p - myPos).Magnitude end
+        end
+    end
+    return best
+end
+
+-- Abre um bau de quest do jogador: chega perto, respeita 2 s desde o surgimento e pede pelo canal do jogo
+-- (QuestChest {Id}; Reveal antes quando o bau pede); sem canal ou recusado, tenta o ProximityPrompt do bau.
+function Flow.openChest(c, alive)
+    State.status = "Indo abrir o bau da quest"
+    if not goNear(c.part.Position, math.max(Native.chestReach() - 2, 3), alive) then
+        Native.chestBackoff[c.model] = os.clock() + 5
+        return false
+    end
+    local early = c.spawnedAt > 0 and (c.spawnedAt + 2 - workspace:GetServerTimeNow()) or 0
+    if early > 0 then waitWhile(math.min(early, 3), alive) end
+    local ok = false
+    if Native.ChestReq and type(c.id) == "string" then
+        if c.reveal then
+            State.status = "Revelando o bau da quest"
+            Native.request(Native.ChestReq, { Id = c.id, Reveal = true }, 10)
+            waitWhile(2.1, alive)
+        end
+        State.status = "Abrindo o bau da quest"
+        local r = Native.request(Native.ChestReq, { Id = c.id }, 10)
+        ok = type(r) == "table" and r.ok == true
+        if not ok then State.lastChestError = type(r) == "table" and tostring(r.message) or "sem resposta" end
+    end
+    if not ok and c.model.Parent then
+        local prompt = c.model:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if prompt then
+            triggerPrompt(prompt)
+            waitWhile(1, alive)
+            ok = c.model.Parent == nil or c.model:GetAttribute("OpenedAt") ~= nil
+        end
+    end
+    if ok then
+        State.chestsOpened = (State.chestsOpened or 0) + 1
+        State.lastChestError = nil
+        notify("Bau da quest aberto")
+    else
+        Native.chestBackoff[c.model] = os.clock() + 5
+        warnOnce("chestfail", "Bau da quest nao abriu: " .. tostring(State.lastChestError or "sem canal nem prompt"))
+    end
+    State.nextQuestCheck = 0
+    return ok
+end
+
+-- Quest do jogo completa e parada na lista. No video da v7 o jogo mostrava "Slime Splatter complete /
+-- Your chest (in combat)": a recompensa (bau) so sai fora de combate, e o hub seguia lutando.
+-- Agora: para de lutar, vai ao quadro, espera o bau, abre, e a proxima volta do loop pega quests novas.
+function Flow.nativeTurnIn(alive)
+    local _, _, root = getCharacter()
+    if not root then return false end
+    local waiting = {}
+    for _, q in ipairs(State.questList or {}) do
+        if q.id and q.cur >= q.max then waiting[q.id] = q.text or q.id end
+    end
+    if next(waiting) == nil then return true end
+    local safe = Flow.nearestBoardPoint(root.Position)
+    State.status = "Quest completa: saindo da luta (indo ao quadro) para o bau aparecer"
+    if safe then
+        goNear(safe, math.max((tonumber(Native.Quests.BoardReach) or 12) - 3, 3), alive)
+    else
+        goNear(root.Position + Vector3.new(0, 25, 0), 3, alive) -- sem quadro conhecido: sobe, longe dos mobs
+    end
+    local t0, limit = os.clock(), CONFIG.Quest.ChestWait
+    while alive() and os.clock() - t0 < limit do
+        local _, hum = getCharacter()
+        if not hum or farmLowHealth(hum) then return false end
+        local chests = Native.chests()
+        if #chests > 0 then
+            Flow.openChest(chests[1], alive)
+        else
+            State.loopBeat = os.clock()
+            State.status = ("Quest completa: esperando o bau fora de combate (%d/%ds)"):format(
+                math.floor(os.clock() - t0), limit)
+            task.wait(0.5)
+        end
+        -- saiu da lista do jogo = entregue
+        local list = Native.activeQuests()
+        local left = 0
+        for _, q in ipairs(list) do if waiting[q.id] and q.cur >= q.max then left += 1 end end
+        if left == 0 then
+            State.status = "Quest entregue: indo pegar a proxima"
+            State.boardFull = false
+            return true
+        end
+    end
+    if not alive() then return false end
+    -- sem bau: tenta o quadro pela tela (botoes de entregar), e depois segue farmando sem travar
+    if CONFIG.Quest.AutoBoard then pcall(Flow.visitQuestBoardRef, "turnin", alive) end
+    local list = Native.activeQuests()
+    local names = {}
+    for _, q in ipairs(list) do
+        if waiting[q.id] and q.cur >= q.max then
+            State.doneStuck[q.id] = os.clock() + CONFIG.Quest.StuckRetry
+            table.insert(names, waiting[q.id])
+        end
+    end
+    if #names == 0 then State.boardFull = false; return true end
+    notify(("Quest completa sem bau em %ds (%s). Sigo farmando e tento de novo em %ds."):format(limit,
+        table.concat(names, ", "), CONFIG.Quest.StuckRetry))
+    return false
 end
 
 -- Uma visita ao quadro: entrega tudo que esta completo e aceita as melhores quests ate MaxActive.
@@ -2325,6 +2530,8 @@ local function visitQuestBoard(mode, alive)
     State.killsSinceQuest = 0
     return true
 end
+
+Flow.visitQuestBoardRef = visitQuestBoard
 
 local function floorUp(alive)
     State.status = "Subindo de floor"
@@ -2642,6 +2849,12 @@ local function doGetQuest(alive)
 end
 
 local function doTurnIn(alive)
+    if Native.questsUsable() then
+        local ok = Flow.nativeTurnIn(alive)
+        State.nextBoardVisit = os.clock() + (ok and 0 or 3)
+        State.nextQuestCheck = 0
+        return ok
+    end
     State.nextBoardVisit = os.clock() + CONFIG.Quest.BoardCooldown
     local ok
     if Remotes.has("QuestTurnIn") then
@@ -2693,18 +2906,27 @@ local function refreshQuestInfo()
             State.boardFullAt = os.clock()
             if #Native.offers() > 0 then State.boardFull = false end
         end
-        -- completa ha menos de 10 s: o jogo costuma entregar sozinho; so vai ao quadro se ela ficar
+        local secs = State.boardFull and Native.boardRefreshIn() or -1
+        State.boardRefreshText = secs >= 0 and ("renova em %ds"):format(math.ceil(secs)) or nil
+        -- quest completa que continua na lista: vai entregar (sair da luta e abrir o bau) depois de DoneGrace s.
+        -- As que ja falharam (sem bau) ficam de lado por StuckRetry s para o farm nao travar.
         State.nativeDoneAt = State.nativeDoneAt or {}
-        local kept = {}
+        local kept, waitingDone = {}, 0
         for _, q in ipairs(list) do
             if q.cur >= q.max then
                 State.nativeDoneAt[q.id] = State.nativeDoneAt[q.id] or os.clock()
-                if os.clock() - State.nativeDoneAt[q.id] >= 10 then table.insert(kept, q) end
+                local stuck = (State.doneStuck[q.id] or 0) > os.clock()
+                if stuck then
+                    waitingDone += 1
+                elseif os.clock() - State.nativeDoneAt[q.id] >= CONFIG.Quest.DoneGrace then
+                    table.insert(kept, q)
+                end
             else
                 State.nativeDoneAt[q.id] = nil
                 table.insert(kept, q)
             end
         end
+        State.questDoneStuck = waitingDone
         list = kept
     else
         list = readQuestProgress()
@@ -2715,6 +2937,29 @@ local function refreshQuestInfo()
         list = { { cur = State.killsSinceQuest, max = k, mob = State.questMob } } -- contagem propria
     end
     State.questList = list
+    -- Rodizio: quest aberta sem progresso ha FocusAfter s (mob mais longe, sempre trocado pelo mais perto)
+    -- vira o foco ate andar; se nem assim andar em 60 s, solta e espera de novo.
+    local now = os.clock()
+    State.questSeen = State.questSeen or {}
+    local oldest, oldestT
+    for i, q in ipairs(list) do
+        local key = tostring(q.id or q.text or q.mob or i)
+        local seen = State.questSeen[key]
+        if not seen or seen.cur ~= q.cur then
+            State.questSeen[key] = { cur = q.cur, t = now }
+            if State.questFocusKey == key then State.questFocusKey, State.questFocusMob = nil, nil end
+        elseif q.cur < q.max and q.mob and (not oldestT or seen.t < oldestT) then
+            oldest, oldestT = { key = key, mob = q.mob }, seen.t
+        end
+    end
+    local focusAfter = CONFIG.Quest.FocusAfter
+    if State.questFocusKey and (now - (State.questFocusAt or now) > 60 or not State.questSeen[State.questFocusKey]) then
+        local s0 = State.questSeen[State.questFocusKey]
+        if s0 then s0.t = now end
+        State.questFocusKey, State.questFocusMob = nil, nil
+    elseif not State.questFocusKey and focusAfter > 0 and oldest and now - oldestT > focusAfter and #list > 1 then
+        State.questFocusKey, State.questFocusMob, State.questFocusAt = oldest.key, oldest.mob, now
+    end
     local mobs, texts = {}, {}
     for _, q in ipairs(list) do
         if q.mob and q.cur < q.max and not table.find(mobs, q.mob) then table.insert(mobs, q.mob) end
@@ -2784,6 +3029,7 @@ end
 State.deaths = {}
 local function onDeath()
     local now = os.clock()
+    State.diedAt = now
     table.insert(State.deaths, now)
     while State.deaths[1] and now - State.deaths[1] > 300 do table.remove(State.deaths, 1) end
     if Fly.follow and Fly.follow.Parent then -- morreu lutando: sobe a altura deste tipo de mob
@@ -2793,6 +3039,7 @@ local function onDeath()
             State.heightFor[base] = math.min(CONFIG.Farm.FlyHeightMax, heightFor(base) + 3)
         end
     end
+    flyStop()
     local max = CONFIG.Safety.MaxDeaths
     if State.farming and max > 0 and #State.deaths >= max then
         State.farming = false
@@ -2802,107 +3049,186 @@ local function onDeath()
     end
 end
 
+-- Um passo do farm (uma decisao + a acao dela). Erros aqui nao derrubam o loop.
+function Flow.farmStep()
+    local char, hum, root = getCharacter()
+    if not char then
+        flyStop()
+        State.status = State.diedAt and "Morreu: esperando renascer" or "Aguardando personagem"
+        task.wait(1)
+        return
+    end
+
+    if CONFIG.Move.AutoMount and State.mountedChar ~= char and Remotes.has("Mount") then
+        if Remotes.fireWait("Mount", {}, 3, farmAlive) then State.mountedChar = char end
+    end
+    local stopMin = CONFIG.Safety.StopAfterMin
+    if stopMin > 0 and State.farmStart and os.clock() - State.farmStart >= stopMin * 60 then
+        State.farming = false
+        flyStop()
+        State.status = ("Parado: %d min concluidos"):format(stopMin)
+        notify(State.status)
+        return
+    end
+    if State.deathChar ~= char then -- conecta a morte de cada personagem novo
+        local respawned = State.deathChar ~= nil
+        State.deathChar = char
+        connect(hum.Died, onDeath)
+        if respawned then
+            -- personagem novo (renasceu): solta o voo antigo e da tempo do jogo carregar arma e mapa
+            flyStop()
+            Fly.side = false
+            State.status = "Renasceu: voltando ao farm"
+            State.nextQuestCheck = 0
+            State.respawns = (State.respawns or 0) + 1
+            waitWhile(2.5, farmAlive)
+            return
+        end
+    end
+    ensureWeapon(char, hum)
+    floorTick(farmAlive)
+    xpTick()
+    if CONFIG.Quest.Enabled then refreshQuestInfo() end
+
+    local qms = CONFIG.Quest.Enabled and State.questMobs or nil
+    if qms and State.questFocusMob and table.find(qms, State.questFocusMob) then qms = { State.questFocusMob } end
+    local scan = scanMobs(root.Position, qms)
+    local remembered = qms and rememberedQuestMob(root.Position, qms)
+    local qm = remembered
+    local mem = remembered and State.mobMemory[remembered]
+    local action, why = QuestMachine.decide({
+        lowHealth = healthPercent(hum) < CONFIG.Safety.LowHealthPercent and os.clock() >= (State.restSkipUntil or 0),
+        playerNear = otherPlayerNear(root.Position),
+        breakDue = os.clock() >= State.nextBreakAt,
+        questEnabled = CONFIG.Quest.Enabled,
+        quests = State.questList,
+        questMobs = qms,
+        maxActive = questMaxActive(),
+        occupied = State.questOccupied,
+        authoritative = State.questSource == "jogo",
+        boardFull = State.boardFull,
+        hintNewQuest = State.questHint,
+        hasQuest = State.questAccepted,
+        boardReady = os.clock() >= State.nextBoardVisit,
+        questMobVisible = scan.quest ~= nil,
+        questMobRemembered = mem ~= nil,
+        anyMobVisible = scan.general ~= nil,
+        farmOthers = CONFIG.Farm.FarmOthersWhenNoQuestMob,
+        chestReady = CONFIG.Quest.CollectChests and Native.questsUsable() and #Native.chests() > 0,
+    })
+    State.action, State.actionWhy = action, why
+
+    if action == "REST" then
+        -- sai de perto dos mobs antes de esperar (parado embaixo deles a vida nao volta)
+        State.resting = true
+        State.status = "Vida baixa: saindo da luta para regenerar"
+        local safe = Native.questsUsable() and Flow.nearestBoardPoint(root.Position)
+        if CONFIG.Farm.MoveMode == "Fly" then
+            if safe and (safe - root.Position).Magnitude < 600 then
+                goNear(safe, 8, farmAlive)
+            else
+                goNear(root.Position + Vector3.new(0, 20, 0), 2, farmAlive)
+            end
+        else
+            flyStop()
+            hum:MoveTo(root.Position)
+        end
+        local t0 = os.clock()
+        while farmAlive() and getCharacter() and healthPercent(hum) < CONFIG.Safety.ResumeHealthPercent do
+            State.loopBeat = os.clock()
+            State.status = ("Vida baixa: regenerando (%d%%)"):format(math.floor(healthPercent(hum)))
+            if os.clock() - t0 > CONFIG.Safety.RestTimeout then
+                State.status = "Vida nao voltou a tempo: seguindo"
+                State.restSkipUntil = os.clock() + 20
+                break
+            end
+            task.wait(0.5)
+        end
+        State.resting = false
+    elseif action == "WAIT" then
+        State.status = "Jogador por perto, pausado"
+        flyStop()
+        waitWhile(rng:NextNumber(2, 4), farmAlive)
+    elseif action == "BREAK" then
+        local h = CONFIG.Human
+        local len = rng:NextNumber(h.BreakLengthMin, h.BreakLengthMax)
+        State.status = ("Pausa humana (%ds)"):format(math.floor(len))
+        flyStop()
+        waitWhile(len, farmAlive)
+        scheduleBreak()
+    elseif action == "CLAIM" then
+        local c = Native.chests()[1]
+        if c then Flow.openChest(c, farmAlive) end
+    elseif action == "GET_QUEST" then
+        doGetQuest(farmAlive)
+    elseif action == "TURN_IN" then
+        doTurnIn(farmAlive)
+    elseif action == "FARM_QUEST" or action == "FARM_ANY" then
+        local t = (action == "FARM_QUEST") and scan.quest or scan.general
+        local maxDist = (action == "FARM_QUEST") and CONFIG.Farm.QuestSearchDistance or CONFIG.Farm.MaxTargetDistance
+        fightTarget(t.model, t.hum, t.root, maxDist)
+        if farmAlive() then
+            waitWhile(rng:NextNumber(0.3, 0.8), farmAlive) -- tempo para o drop aparecer
+            collectNearbyLoot(farmAlive)
+            State.nextQuestCheck = 0 -- rele o progresso logo apos o abate
+        end
+        local mp = CONFIG.Human.MicroPause
+        if rng:NextNumber() < mp.chance then
+            State.status = "Micro pausa"
+            waitWhile(humanDelay(mp), farmAlive)
+        end
+    elseif action == "SEEK_QUEST" then
+        State.status = "Procurando " .. qm
+        goNear(mem.pos, 10, farmAlive)
+        if State.mobMemory[qm] == mem then State.mobMemory[qm] = nil end -- chegou e nao achou: esquece
+    else
+        collectNearbyLoot(farmAlive)
+        flyStop()
+        State.status = "Sem alvos por perto"
+        waitWhile(rng:NextNumber(1.5, 3), farmAlive)
+    end
+end
+
 local function farmLoop()
     -- os modulos do jogo esperam a identidade de script do jogo (o script publico faz o mesmo)
     pcall(function() if setthreadidentity then setthreadidentity(2) end end)
     scheduleBreak()
+    local errors = 0
     while State.running do
+        State.loopBeat = os.clock()
         if not State.farming then task.wait(0.25); continue end
-
-        local char, hum, root = getCharacter()
-        if not char then State.status = "Aguardando personagem"; task.wait(1); continue end
-
-        if CONFIG.Move.AutoMount and State.mountedChar ~= char and Remotes.has("Mount") then
-            if Remotes.fireWait("Mount", {}, 3, farmAlive) then State.mountedChar = char end
-        end
-        local stopMin = CONFIG.Safety.StopAfterMin
-        if stopMin > 0 and State.farmStart and os.clock() - State.farmStart >= stopMin * 60 then
-            State.farming = false
-            flyStop()
-            State.status = ("Parado: %d min concluidos"):format(stopMin)
-            notify(State.status)
-            continue
-        end
-        if State.deathChar ~= char then -- conecta a morte de cada personagem novo
-            State.deathChar = char
-            connect(hum.Died, onDeath)
-        end
-        ensureWeapon(char, hum)
-        floorTick(farmAlive)
-        xpTick()
-        if CONFIG.Quest.Enabled then refreshQuestInfo() end
-
-        local qms = CONFIG.Quest.Enabled and State.questMobs or nil
-        local scan = scanMobs(root.Position, qms)
-        local remembered = qms and rememberedQuestMob(root.Position, qms)
-        local qm = remembered
-        local mem = remembered and State.mobMemory[remembered]
-        local action, why = QuestMachine.decide({
-            lowHealth = healthPercent(hum) < CONFIG.Safety.LowHealthPercent,
-            playerNear = otherPlayerNear(root.Position),
-            breakDue = os.clock() >= State.nextBreakAt,
-            questEnabled = CONFIG.Quest.Enabled,
-            quests = State.questList,
-            questMobs = qms,
-            maxActive = questMaxActive(),
-            occupied = State.questOccupied,
-            authoritative = State.questSource == "jogo",
-            boardFull = State.boardFull,
-            hintNewQuest = State.questHint,
-            hasQuest = State.questAccepted,
-            boardReady = os.clock() >= State.nextBoardVisit,
-            questMobVisible = scan.quest ~= nil,
-            questMobRemembered = mem ~= nil,
-            anyMobVisible = scan.general ~= nil,
-            farmOthers = CONFIG.Farm.FarmOthersWhenNoQuestMob,
-        })
-        State.action, State.actionWhy = action, why
-
-        if action == "REST" then
-            State.status = "Vida baixa, esperando regenerar"
-            flyStop()
-            hum:MoveTo(root.Position)
-            while farmAlive() and getCharacter() and healthPercent(hum) < CONFIG.Safety.ResumeHealthPercent do
-                task.wait(0.5)
-            end
-        elseif action == "WAIT" then
-            State.status = "Jogador por perto, pausado"
-            flyStop()
-            waitWhile(rng:NextNumber(2, 4), farmAlive)
-        elseif action == "BREAK" then
-            local h = CONFIG.Human
-            local len = rng:NextNumber(h.BreakLengthMin, h.BreakLengthMax)
-            State.status = ("Pausa humana (%ds)"):format(math.floor(len))
-            flyStop()
-            waitWhile(len, farmAlive)
-            scheduleBreak()
-        elseif action == "GET_QUEST" then
-            doGetQuest(farmAlive)
-        elseif action == "TURN_IN" then
-            doTurnIn(farmAlive)
-        elseif action == "FARM_QUEST" or action == "FARM_ANY" then
-            local t = (action == "FARM_QUEST") and scan.quest or scan.general
-            local maxDist = (action == "FARM_QUEST") and CONFIG.Farm.QuestSearchDistance or CONFIG.Farm.MaxTargetDistance
-            fightTarget(t.model, t.hum, t.root, maxDist)
-            if farmAlive() then
-                waitWhile(rng:NextNumber(0.3, 0.8), farmAlive) -- tempo para o drop aparecer
-                collectNearbyLoot(farmAlive)
-                State.nextQuestCheck = 0 -- rele o progresso logo apos o abate
-            end
-            local mp = CONFIG.Human.MicroPause
-            if rng:NextNumber() < mp.chance then
-                State.status = "Micro pausa"
-                waitWhile(humanDelay(mp), farmAlive)
-            end
-        elseif action == "SEEK_QUEST" then
-            State.status = "Procurando " .. qm
-            goNear(mem.pos, 10, farmAlive)
-            if State.mobMemory[qm] == mem then State.mobMemory[qm] = nil end -- chegou e nao achou: esquece
+        local ok, err = pcall(Flow.farmStep)
+        if ok then
+            errors = 0
         else
-            collectNearbyLoot(farmAlive)
+            errors += 1
+            State.lastError = tostring(err)
+            State.status = "Erro no farm, recuperando: " .. string.sub(State.lastError, 1, 80)
+            warnOnce("farmerr" .. string.sub(State.lastError, 1, 40), "[Ascendia Hub] erro no farm: " .. State.lastError)
             flyStop()
-            State.status = "Sem alvos por perto"
-            waitWhile(rng:NextNumber(1.5, 3), farmAlive)
+            task.wait(math.min(errors, 5)) -- erro repetido: espera mais antes de tentar de novo
+        end
+    end
+end
+
+-- Anti-travamento: se o farm ficar Watchdog s sem nenhum sinal de vida (espera eterna, pedido que nunca
+-- volta), cancela a thread e comeca outra.
+function Flow.startFarmThread()
+    State.loopBeat = os.clock()
+    State.farmThread = task.spawn(farmLoop)
+end
+function Flow.watchdogLoop()
+    while State.running do
+        task.wait(5)
+        local limit = CONFIG.Safety.Watchdog
+        if State.farming and limit > 0 and os.clock() - (State.loopBeat or os.clock()) > limit then
+            State.loopRestarts += 1
+            pcall(task.cancel, State.farmThread)
+            stopTween()
+            flyStop()
+            State.resting = false
+            notify(("O farm ficou %ds sem progresso; reiniciei o loop."):format(limit))
+            Flow.startFarmThread()
         end
     end
 end
@@ -3482,7 +3808,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(46, 22)
     subtitle.Size = UDim2.new(0, 300, 0, 14)
     table.insert(updaters, function()
-        subtitle.Text = ("v7  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v8  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -3994,7 +4320,8 @@ local function runHub()
             return ("Quests ativas (%d/%d, lidas %s): %s\nAlvos: %s\nEntregues: %d%s"):format(
                 n, questMaxActive(), State.questSource or "-", State.questText or "nenhuma lida",
                 (State.questMobs and #State.questMobs > 0) and table.concat(State.questMobs, ", ") or "-",
-                State.questsDone or 0, State.boardFull and "   (quadro sem mais quests agora)" or "")
+                State.questsDone or 0, State.boardFull and ("   (quadro sem quest nova" ..
+                    (State.boardRefreshText and (", " .. State.boardRefreshText) or "") .. ")") or "")
         end)
     end
     do
@@ -4061,9 +4388,38 @@ local function runHub()
             return ("Lido na tela: %s\nUltima escolhida: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
                 State.lastOffer or "-", bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
         end)
-        button(c, "Ir ao quadro agora", function() manualTask(function(alive) visitQuestBoard("accept", alive) end) end)
+        button(c, "Ir ao quadro agora", function()
+            manualTask(function(alive)
+                if Native.questsUsable() then nativeTakeQuests(alive) else visitQuestBoard("accept", alive) end
+            end)
+        end)
         button(c, "Liberar quadro (tentar pegar mais)", function() State.boardFull = false end, "plain")
         button(c, "Gravar NPC de quest mais proximo", recordQuestNpc, "plain")
+    end
+    do
+        local c = card(pQuest, "Recompensa (bau da quest)")
+        toggleP(c, "Abrir baus das quests", "Sai da luta quando completa, espera o bau e abre", "Quest.CollectChests")
+        sliderP(c, "Esperar o bau ate", "Fora de combate, perto do quadro", "Quest.ChestWait", 10, 120, 5, " s")
+        sliderP(c, "Tentar de novo quest sem bau", "Enquanto isso segue farmando", "Quest.StuckRetry", 30, 600, 10, " s")
+        sliderP(c, "Rodizio de quests", "Quest parada ha X s vira prioridade. 0 = desliga", "Quest.FocusAfter", 0, 600, 10, " s")
+        info(c, function()
+            local stuck = 0
+            for _, t in pairs(State.doneStuck) do if t > os.clock() then stuck += 1 end end
+            return ("Baus abertos: %d | prontos agora: %d\nCompletas esperando de novo: %d\nQuadro: %s\nCanal do bau: %s%s"):format(
+                State.chestsOpened or 0, Native.questsUsable() and #Native.chests() or 0, stuck,
+                State.boardFull and ("sem quest nova" .. (State.boardRefreshText and (" (" .. State.boardRefreshText .. ")") or ""))
+                    or "ok",
+                Native.ChestReq and "ok" or "nao achado",
+                State.lastChestError and ("\nUltimo erro do bau: " .. State.lastChestError) or "")
+        end)
+        button(c, "Abrir bau agora", function()
+            manualTask(function(alive)
+                local list = Native.questsUsable() and Native.chests() or {}
+                if #list == 0 then notify("Nenhum bau seu esperando."); return end
+                Flow.openChest(list[1], alive)
+            end)
+        end)
+        button(c, "Tentar entregar as completas de novo", function() table.clear(State.doneStuck) end, "plain")
     end
 
     ---------------- Aba Combate ----------------
@@ -4415,6 +4771,8 @@ local function runHub()
         sliderP(c, "Limite de remotes por segundo", nil, "Safety.RemoteBudgetPerSec", 1, 20, 1)
         sliderP(c, "Parar o farm depois de", "0 = nunca", "Safety.StopAfterMin", 0, 600, 5, " min")
         sliderP(c, "Parar se morrer (em 5 min)", "0 = nunca", "Safety.MaxDeaths", 0, 10, 1, "x")
+        sliderP(c, "Esperar vida voltar ate", "Depois segue, para nao travar", "Safety.RestTimeout", 20, 300, 10, " s")
+        sliderP(c, "Anti-travamento", "Sem progresso por X s reinicia o farm. 0 = desliga", "Safety.Watchdog", 0, 600, 10, " s")
     end
     do
         local c = card(pCfg, "Desempenho")
@@ -4570,7 +4928,7 @@ local function runHub()
         -- usados pelos testes de simulacao (fora do jogo)
         _test = { registry = registry, window = window, bubble = bubble, setMinimized = setMinimized, uiTick = uiTick,
             panic = panic, setFarming = setFarming, QuestMachine = QuestMachine, AttackTune = AttackTune, Fly = Fly, Native = Native,
-            tabs = tabs, tabButtons = tabButtons,
+            tabs = tabs, tabButtons = tabButtons, travelLimit = Flow.travelLimit, Flow = Flow, goNear = goNear,
             minBtn = minBtn },
     }
 
@@ -4586,8 +4944,9 @@ local function runHub()
         pcall(Native.installHook)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v7 carregado. Aperte INICIAR FARM.")
-    task.spawn(farmLoop)
+    notify("Ascendia Hub v8 carregado. Aperte INICIAR FARM.")
+    Flow.startFarmThread()
+    task.spawn(Flow.watchdogLoop)
 end
 
 runHub()

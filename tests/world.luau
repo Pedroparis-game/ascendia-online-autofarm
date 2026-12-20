@@ -231,6 +231,7 @@ function WORLD.damageMob(best)
     local mr = best:FindFirstChild("HumanoidRootPart")
     local h = best:FindFirstChildOfClass("Humanoid")
     if best == WORLD.contestedMob then WORLD.contestedHits += 1 end
+    SIM.lastCombatAt = SIM.time
     h.Health = math.max(0, h.Health - (SIM.dmgPerHit or 10))
     if h.Health <= 0 then
         WORLD.mobs[best] = nil
@@ -242,16 +243,20 @@ function WORLD.damageMob(best)
         end
         refreshQuestLabel()
         if WORLD.nativeKill then WORLD.nativeKill(kind) end
-        local pos = mr.Position
+        -- renasce perto do ponto de origem (antes andava +6 a cada abate e, em testes longos, saia do mapa)
+        local home = WORLD.home[best] or mr.Position
         local contested = best == WORLD.contestedMob
+        local off = Vector3.new(((WORLD.kills % 3) - 1) * 6, 0, 0)
         task.delay(5, function()
             best:Destroy()
-            local m2 = spawnMob(kind, pos + Vector3.new(6, 0, 0))
+            local m2 = spawnMob(kind, home + (contested and Vector3.zero or off))
+            WORLD.home[m2] = home
             if contested then WORLD.contestedMob = m2 end
         end)
     end
 end
 WORLD.killsByKind = {}
+WORLD.home = setmetatable({}, { __mode = "k" })
 SIM.render3d = true
 INST[service("RunService")].extra.Set3dRenderingEnabled = function(_, v) SIM.render3d = v end
 
@@ -270,6 +275,7 @@ local function worldStep(dt)
     if hit then
         hum.Health = math.max(1, hum.Health - SIM.mobDps * dt)
         SIM.damageTaken += SIM.mobDps * dt
+        SIM.lastCombatAt = SIM.time
     else
         hum.Health = math.min(hum.MaxHealth, hum.Health + 2 * dt)
     end
@@ -346,7 +352,7 @@ local QuestsMod = {
     Boards = { Forest = { Floor = 1 } },
     Window = function(t) return math.floor(t / 60) end, -- ofertas renovam a cada minuto (no teste)
     Offers = function(_, boardId)
-        if boardId ~= "Forest" then return {} end
+        if boardId ~= "Forest" or SIM.noOffers then return {} end
         return { "SlimeChores", "SlimePurge", "EliteHunt", "GatherHerbs", "SlimeSplatter", "WolfTrouble" }
     end,
     BoardModels = function() return { Forest = board } end,
@@ -384,7 +390,9 @@ module("NetRay", Packages, Net)
 WORLD.nativeKill = function(kind)
     for _, v in ipairs(Active:GetChildren()) do
         local def = Defs[v.Name]
-        if def.Objective.Mob == kind and v.Value < def.Objective.Count then
+        if SIM.chestMode and def.Objective.Mob == kind then
+            v.Value += 1 -- como no video da v7: a quest completa fica na lista e o numero continua subindo
+        elseif def.Objective.Mob == kind and v.Value < def.Objective.Count then
             v.Value += 1
             if v.Value >= def.Objective.Count then
                 task.delay(0.5, function()
@@ -394,6 +402,72 @@ WORLD.nativeKill = function(kind)
         end
     end
 end
+-- Modo bau (SIM.chestMode): a quest completa so sai da lista quando o bau dela e aberto, e o bau so aparece
+-- depois de 5 s fora de combate (sem bater e sem apanhar), perto do jogador. Um bau de outro jogador fica no mapa.
+LocalPlayer.UserId = 4242
+QuestsMod.ChestReach = 10
+QuestsMod.SecondsLeft = function(t) return 60 - (t % 60) end
+local ChestFolder = folder("QuestChests", workspace)
+SIM.lastCombatAt, SIM.chestsOpened, SIM.chestRefused, SIM.foreignChestRequests = -100, 0, 0, 0
+WORLD.chestFor, WORLD.chestN = {}, 0
+local function newChest(owner, pos, questId)
+    WORLD.chestN += 1
+    local m = Instance.new("Model")
+    m.Name = "QuestChest"
+    local p = newPart("Lid", pos, m)
+    m.PrimaryPart = p
+    m:SetAttribute("OwnerUserId", owner)
+    m:SetAttribute("ChestId", "C" .. WORLD.chestN)
+    m:SetAttribute("SpawnedAt", workspace:GetServerTimeNow())
+    m.Parent = ChestFolder
+    if questId then WORLD.chestFor[questId] = m end
+    return m
+end
+newChest(777, Vector3.new(-20, 3, 14), nil) -- bau de outro jogador, perto do quadro
+WORLD.chestTick = function()
+    if not SIM.chestMode or SIM.chestNever then return end
+    if SIM.time - SIM.lastCombatAt < 5 then return end
+    for _, v in ipairs(Active:GetChildren()) do
+        local def = Defs[v.Name]
+        if v.Value >= def.Objective.Count and not (WORLD.chestFor[v.Name] and WORLD.chestFor[v.Name].Parent) then
+            newChest(LocalPlayer.UserId, root.Position + Vector3.new(5, -2, 0), v.Name)
+        end
+    end
+end
+local ChestNet = { Request = function(_, data)
+    local reply
+    local target
+    for _, m in ipairs(ChestFolder:GetChildren()) do if m:GetAttribute("ChestId") == data.Id then target = m end end
+    if not target then
+        reply = { ok = false, message = "No chest" }
+    elseif target:GetAttribute("OwnerUserId") ~= LocalPlayer.UserId then
+        SIM.foreignChestRequests += 1
+        reply = { ok = false, message = "Not your chest" }
+    elseif (target.PrimaryPart.Position - root.Position).Magnitude > QuestsMod.ChestReach then
+        reply = { ok = false, message = "Too far" }
+    elseif workspace:GetServerTimeNow() - target:GetAttribute("SpawnedAt") < 2 then
+        reply = { ok = false, message = "Too early" }
+    else
+        for id, m in pairs(WORLD.chestFor) do
+            if m == target then
+                local v = Active:FindFirstChild(id)
+                if v then v:Destroy(); WORLD.nativeCompleted += 1; addXp(Defs[id].Rewards.XP) end
+                WORLD.chestFor[id] = nil
+            end
+        end
+        target:Destroy()
+        SIM.chestsOpened += 1
+        reply = { ok = true }
+    end
+    if not reply.ok then SIM.chestRefused += 1; SIM.lastChestRefusal = reply.message end
+    return promise(reply)
+end }
+local baseRegister = Net.RegisterRequestEvent
+function Net:RegisterRequestEvent(name, opts)
+    if name == "QuestChest" then return ChestNet end
+    return baseRegister(self, name, opts)
+end
+
 SIM.maxNativeActive = 0
 WORLD.nativeActiveCount = function() return #Active:GetChildren() end
 -- pontos de spawn por mob
@@ -420,8 +494,9 @@ local function runSim(seconds)
     local heartbeat = service("RunService").Heartbeat
     while SIM.time < stop do
         SIM.time += dt
-        if not SIM.freezeWorld then worldStep(dt) end
+        if not SIM.freezeWorld then worldStep(dt); if WORLD.chestTick then WORLD.chestTick() end end
         heartbeat:Fire(dt)
+        if SIM.pinPos then root.CFrame = CFrame.new(SIM.pinPos) end -- servidor puxando o personagem de volta
         local ready, rest = {}, {}
         for _, th in ipairs(SIM.threads) do
             if th.wake <= SIM.time then table.insert(ready, th) else table.insert(rest, th) end

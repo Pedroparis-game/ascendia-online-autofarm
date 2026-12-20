@@ -56,6 +56,12 @@ do
     check("decide: quadro cheio -> farma", QM.decide(with({ quests = { { cur = 0, max = 3 } }, boardFull = true })) == "FARM_QUEST")
     check("decide: 3 de 3 -> farma", QM.decide(with({ quests = { { cur = 0, max = 3 }, { cur = 1, max = 8 }, { cur = 0, max = 2 } } })) == "FARM_QUEST")
     check("decide: uma das 3 completa -> entrega", QM.decide(with({ quests = { { cur = 3, max = 3 }, { cur = 1, max = 8 } } })) == "TURN_IN")
+    check("decide v8: bau pronto -> abre antes de lutar", QM.decide(with({ chestReady = true, quests = { { cur = 0, max = 3 } } })) == "CLAIM")
+    check("decide v8: vida baixa ainda vem antes do bau", QM.decide(with({ chestReady = true, lowHealth = true })) == "REST")
+    check("decide v8: completa com quadro em espera -> nao fica parado", QM.decide(with({ quests = { { cur = 3, max = 3 } }, boardReady = false })) ~= "TURN_IN")
+    local TL = H._test.travelLimit
+    check("viagem: limite minimo de 20 s", TL(10, 70) == 20, tostring(TL(10, 70)))
+    check("viagem longa: 1400 st a 70 st/s -> 42 s (antes cortava em 30)", math.abs(TL(1400, 70) - 42) < 0.01, tostring(TL(1400, 70)))
 end
 
 -- 1) GUI: todos os sliders/seletores com valor padrao valido
@@ -198,6 +204,7 @@ check(("XP/h: hub contou %d de %d de XP"):format(State.xpGained or 0, WORLD.xpTo
     (State.xpGained or 0) > 0 and math.abs((State.xpGained or 0) - WORLD.xpTotal) <= 330)
 check("nao bateu no mob disputado por outro jogador", WORLD.contestedHits == 0, tostring(WORLD.contestedHits))
 local _ = maxActiveSeen
+if (WORLD.killsByKind.Direwolf or 0) < 2 then for _, l in ipairs(SIM.trace) do realPrint("  trace5: " .. l) end end
 
 -- 5b) Vida baixa: para de lutar e espera regenerar
 T.setFarming(true)
@@ -354,6 +361,144 @@ check(("sem gancho: bate de lado e acertou %d vezes"):format(SIM.nativeHits - h0
 check("sem gancho: nao marcou o ataque do jogo como quebrado", State.attackFailed.Native == nil)
 CONFIG.Native.ReachHook = true
 
+-- 9) v8: quest completa FICA na lista e o bau so aparece fora de combate (como no video da v7)
+SIM.chestMode = true
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
+table.clear(State.attackFailed)
+hum.Health = 100
+local takes9, done9, kills9, open9 = #WORLD.nativeTakeLog, WORLD.nativeCompleted, WORLD.kills, SIM.chestsOpened
+local qd9 = State.questsDone or 0
+local doneSince, maxWait = {}, 0
+local nativeActive = LocalPlayer:FindFirstChild("Data"):FindFirstChild("Quests"):FindFirstChild("Active")
+T.setFarming(true)
+SIM.trace = {}
+for _ = 1, 60 do
+    for _ = 1, 8 do
+        runSim(0.5)
+        for _, v in ipairs(nativeActive:GetChildren()) do
+            local need = ({ WolfTrouble = 2, SlimeSplatter = 3, SlimePurge = 8, SlimeChores = 5 })[v.Name] or 1
+            if v.Value >= need then
+                doneSince[v] = doneSince[v] or SIM.time
+                maxWait = math.max(maxWait, SIM.time - doneSince[v])
+            end
+        end
+    end
+    table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s pos=%.0f,%.0f,%.0f baus=%d"):format(SIM.time,
+        tostring(State.action), State.status, tostring(State.questText), root.Position.X, root.Position.Y, root.Position.Z,
+        SIM.chestsOpened))
+end
+T.setFarming(false)
+runSim(1)
+check(("bau: abriu %d baus de quest"):format(SIM.chestsOpened - open9), SIM.chestsOpened - open9 >= 4,
+    tostring(SIM.lastChestRefusal))
+check(("bau: quests entregues pelo bau %d (hub contou %d)"):format(WORLD.nativeCompleted - done9, (State.questsDone or 0) - qd9),
+    WORLD.nativeCompleted - done9 >= 4 and (State.questsDone or 0) - qd9 >= WORLD.nativeCompleted - done9 - 1)
+check(("bau: voltou ao quadro e pegou %d quests novas"):format(#WORLD.nativeTakeLog - takes9), #WORLD.nativeTakeLog - takes9 >= 4)
+check(("bau: quest completa esperou no maximo %.0f s"):format(maxWait), maxWait < 50)
+check("bau: nunca pediu o bau de outro jogador", SIM.foreignChestRequests == 0)
+check(("bau: continuou matando (%d)"):format(WORLD.kills - kills9), WORLD.kills - kills9 >= 10)
+
+-- 9b) O bau nunca aparece: nao trava; marca a quest, avisa e volta a farmar
+SIM.chestNever = true
+local kills9b = WORLD.kills
+local warned = #SIM.logs
+hum.Health = 100
+T.setFarming(true)
+runSim(150)
+T.setFarming(false)
+runSim(1)
+local stuckN = 0
+for _, t in pairs(State.doneStuck) do if t > os.clock() then stuckN += 1 end end
+local saidIt = false
+for i = warned + 1, #SIM.logs do if string.find(SIM.logs[i], "sem bau", 1, true) then saidIt = true end end
+check(("sem bau: marcou %d quest(s) completas para tentar depois"):format(stuckN), stuckN >= 1)
+check("sem bau: avisou na tela", saidIt)
+check(("sem bau: seguiu farmando (%d abates)"):format(WORLD.kills - kills9b), WORLD.kills - kills9b >= 5)
+SIM.chestNever = false
+table.clear(State.doneStuck)
+local open9b = SIM.chestsOpened
+T.setFarming(true)
+runSim(90)
+T.setFarming(false)
+runSim(1)
+check(("sem bau: com o bau de volta, abriu %d"):format(SIM.chestsOpened - open9b), SIM.chestsOpened - open9b >= 1)
+
+-- 9c) Quadro vazio: mostra quando renova e volta a pegar quando renovar
+for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+SIM.noOffers = true
+State.boardFull = false
+State.nextBoardVisit = 0
+T.setFarming(true)
+runSim(12)
+local emptyStatus = tostring(State.status) .. " | " .. tostring(State.boardRefreshText)
+check("quadro vazio: diz em quanto tempo renova", string.find(emptyStatus, "renova em", 1, true) ~= nil, emptyStatus)
+local takes9c = #WORLD.nativeTakeLog
+SIM.noOffers = false
+runSim(75)
+T.setFarming(false)
+runSim(1)
+check(("quadro renovou: pegou %d quests"):format(#WORLD.nativeTakeLog - takes9c), #WORLD.nativeTakeLog - takes9c >= 1)
+SIM.chestMode = false
+for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end -- sem o modo bau, quests completas do modo bau nunca sairiam
+table.clear(State.doneStuck)
+
+-- 9d) Preso (servidor puxa de volta): sobe, tenta de novo e desiste sem travar
+local stuck0 = State.stuckCount or 0
+local result, finished = nil, false
+SIM.pinPos = root.Position
+local tStuck = SIM.time
+local tookStuck
+task.spawn(function()
+    result = T.goNear(root.Position + Vector3.new(400, 0, 0), 3, function() return true end)
+    finished = true
+    tookStuck = SIM.time - tStuck
+end)
+runSim(60)
+SIM.pinPos = nil
+T.Fly.active = false
+runSim(0.5)
+check(("preso: subiu e tentou de novo %d vezes e desistiu em %.0f s (limite da viagem)"):format(
+    (State.stuckCount or 0) - stuck0, tookStuck or -1),
+    finished and result == false and (State.stuckCount or 0) - stuck0 >= 2 and tookStuck <= 22)
+
+-- 9e) Morte: solta o voo, espera, e volta a farmar quando a vida volta
+CONFIG.Safety.MaxDeaths = 0
+hum.Health = 100
+T.setFarming(true)
+runSim(5)
+hum.Health = 0
+runSim(3)
+check("morte: status de espera e voo solto", string.find(State.status, "Morreu", 1, true) ~= nil and not T.Fly.active,
+    State.status)
+hum.Health = 100
+local k9e = WORLD.kills
+runSim(60)
+check(("morte: voltou a farmar (%d abates)"):format(WORLD.kills - k9e), WORLD.kills - k9e >= 2)
+T.setFarming(false)
+runSim(1)
+CONFIG.Safety.MaxDeaths = 3
+
+-- 9f) Anti-travamento: uma chamada que nunca volta trava o loop; o vigia reinicia sozinho
+CONFIG.Safety.Watchdog = 30
+local realChests = T.Native.chests
+local frozeOnce = false
+T.Native.chests = function()
+    -- trava so a thread do farm (a interface tambem le os baus)
+    if not frozeOnce and coroutine.running() == State.farmThread then frozeOnce = true; while true do task.wait(1) end end
+    return realChests()
+end
+local r0, k9f = State.loopRestarts, WORLD.kills
+hum.Health = 100
+T.setFarming(true)
+runSim(80)
+T.setFarming(false)
+runSim(1)
+T.Native.chests = realChests
+check(("anti-travamento: reiniciou o loop %d vez(es)"):format(State.loopRestarts - r0), frozeOnce and State.loopRestarts - r0 == 1)
+check(("anti-travamento: voltou a farmar (%d abates)"):format(WORLD.kills - k9f), WORLD.kills - k9f >= 2)
+CONFIG.Safety.Watchdog = 120
+
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
 CONFIG.Native.Enabled = false
 attackBtn.Visible = false
@@ -370,7 +515,12 @@ CONFIG.Farm.Position = "Auto"
 hum.Health = 100
 local k8 = WORLD.kills
 T.setFarming(true)
-runSim(60)
+SIM.trace = {}
+for _ = 1, 12 do
+    runSim(5)
+    table.insert(SIM.trace, ("PC t=%.0f acao=%s status=%s quests=%s pos=%.0f,%.0f,%.0f hp=%.0f"):format(SIM.time,
+        tostring(State.action), State.status, tostring(State.questText), root.Position.X, root.Position.Y, root.Position.Z, hum.Health))
+end
 T.setFarming(false)
 runSim(1)
 local cst = State.atkStats.Click or { sent = 0, hits = 0 }
