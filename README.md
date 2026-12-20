@@ -1,4 +1,4 @@
-# Ascendia Hub v13 (Ascendia Online, Roblox)
+# Ascendia Hub v14 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,22 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v14 (preso em paredão)
+
+No vídeo, o personagem ficava colado num paredão, a caminho de um Wolf a 545 st, e a distância até subia (545, depois 580, depois 595). O voo do hub escreve a posição do personagem direto a cada quadro, e isso atravessa parede com ou sem noclip. Se mesmo assim ele não passa e ainda é empurrado para trás, quem está segurando é o **jogo/servidor**, não a colisão local. Isso foi deduzido pelos quadros do vídeo, **não medido**. Também não mudou nada no noclip desde a v10. O que mudou na v12 é que o hub agora termina todas as quests, então foi atrás de um Wolf longe, atrás desse paredão.
+
+O que a v14 faz:
+- **Passa por cima.** Se fica 5 s sem chegar mais perto do destino ou do mob, o hub procura o topo da barreira com raycast, sobe na vertical, atravessa lá no alto e desce do outro lado. Se o raycast não vê a barreira, ele sobe às cegas: 25 st, depois 70 st, depois 150 st.
+- **Não fica preso para sempre.** Se nem por cima der, ele desiste desse mob por 3 min e avisa. Se todas as quests abertas pedem mobs que ele não alcança, isso conta como "quests paradas": ele entrega as completas e pega outras.
+- **Diagnóstico** em Movimento: mostra se o noclip está ligado, se a física do personagem está com você ou com o servidor (precisa de `isnetworkowner` no executor), quantas vezes passou por cima e quais mobs ficaram de lado.
+
+Simulação: **182 de 182 testes passaram em 7 execuções seguidas**. O "servidor" do teste nunca deixa o personagem entrar na parede, com ou sem noclip:
+- penhasco de 120 st: passou por cima em 11 s;
+- barreira invisível ao raycast: passou em 19 s, subindo às cegas;
+- barreira sem fim: desistiu e marcou o destino, sem travar.
+
+**Não testado no jogo.**
 
 ## Novidades da v13 (sempre a melhor espada)
 

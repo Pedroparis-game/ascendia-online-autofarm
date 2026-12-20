@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v13 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v14 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 13,
+    Version = 14,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -217,6 +217,7 @@ if env.__AscendiaFarm and env.__AscendiaFarm.Unload then pcall(env.__AscendiaFar
 local State = {
     running = true,
     doneStuck = {},   -- id da quest completa sem bau -> ate quando ignorar
+    unreachable = {}, -- tipo de mob atras de barreira -> ate quando pular
     chestsOpened = 0,
     loopBeat = 0,     -- ultimo "batimento" do farmLoop (anti-travamento)
     loopRestarts = 0,
@@ -724,6 +725,7 @@ local function loadProfile(name)
     end
     if data.Version == 11 then data.Version = 12 end -- v11 -> v12: so campos novos (terminar todas, boss)
     if data.Version == 12 then data.Version = 13 end -- v12 -> v13: so campos novos (melhor arma)
+    if data.Version == 13 then data.Version = 14 end -- v13 -> v14: sem campos novos (rota por cima de barreiras)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1459,6 +1461,11 @@ local function flyStep(dt)
         end
     end
     local pos = root.Position
+    if type(isnetworkowner) == "function" and os.clock() >= (Fly.nextOwnerCheck or 0) then
+        Fly.nextOwnerCheck = os.clock() + 1
+        local okO, own = pcall(isnetworkowner, root)
+        State.netOwner = okO and own or nil -- false: o servidor controla a fisica (noclip do cliente nao vale)
+    end
     -- Servidor puxou o personagem de volta (anti-teleporte): desacelera o voo.
     if Fly.lastSet and (pos - Fly.lastSet).Magnitude > 8 then
         local now = os.clock()
@@ -1520,6 +1527,57 @@ function Flow.travelLimit(dist, speed)
     return math.max(20, dist / math.max(speed or 1, 1) * 1.6 + 10)
 end
 
+-- Rota por cima de uma barreira: sobe na vertical ate 'cruise', atravessa nessa altura, depois desce. Pura.
+function Flow.overRoute(from, to, cruise)
+    local y = math.max(cruise, from.Y, to.Y)
+    return { Vector3.new(from.X, y, from.Z), Vector3.new(to.X, y, to.Z) }
+end
+
+-- Altura do topo do que esta entre 'from' e 'to' (raycast ignorando personagem e mobs). nil = nada no caminho
+-- ou raycast indisponivel. Amostra o topo ao longo de ate 200 st depois do ponto de batida.
+function Flow.obstacleTop(from, to)
+    if not RaycastParams then return nil end
+    local ok, top = pcall(function()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local skip = { LocalPlayer.Character }
+        for _, n in ipairs({ "Alive", "Mobs", "Enemies", "NPCs" }) do
+            local f = workspace:FindFirstChild(n)
+            if f then table.insert(skip, f) end
+        end
+        params.FilterDescendantsInstances = skip
+        local delta = to - from
+        local hit = workspace:Raycast(from, delta, params)
+        if not hit then return nil end
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.zero
+        local best = hit.Position.Y
+        for i = 0, 13 do
+            local q = hit.Position + dir * (i * 15)
+            local down = workspace:Raycast(Vector3.new(q.X, from.Y + 1500, q.Z), Vector3.new(0, -3000, 0), params)
+            if down then best = math.max(best, down.Position.Y) end
+        end
+        return best
+    end)
+    return ok and top or nil
+end
+
+-- Um trecho do voo: vai ate p (ou desiste em 'timeout' s / sem avancar 4 s). true se chegou.
+function Flow.flyLeg(p, alive, timeout)
+    flySetGoal(p)
+    local t0, bestD, bestAt = os.clock(), math.huge, os.clock()
+    while alive() and Fly.active and os.clock() - t0 < timeout do
+        local _, _, root = getCharacter()
+        if not root then return false end
+        State.loopBeat = os.clock()
+        local d = (root.Position - p).Magnitude
+        if d <= 3 or Fly.arrived then return true end
+        if d < bestD - 2 then bestD, bestAt = d, os.clock() elseif os.clock() - bestAt > 4 then return false end
+        task.wait(0.05)
+    end
+    return false
+end
+
 local function flyTo(pos, within, alive)
     flySetGoal(pos)
     local t0 = os.clock()
@@ -1534,20 +1592,28 @@ local function flyTo(pos, within, alive)
         if d <= within or Fly.arrived then return true end
         if d < bestD - 2 then
             bestD, bestAt = d, os.clock()
-        elseif os.clock() - bestAt > 6 then
-            -- sem chegar mais perto ha 6 s (preso ou puxado de volta): sobe um pouco e tenta de novo
+        elseif os.clock() - bestAt > 5 then
+            -- sem chegar mais perto ha 5 s: barreira que o jogo segura (o noclip nao basta quando o servidor
+            -- controla a fisica do personagem). Passa POR CIMA: acha o topo com raycast, sobe, atravessa, desce.
             nudges += 1
             State.stuckCount = (State.stuckCount or 0) + 1
             if nudges > 3 then
                 State.status = "Preso no caminho: desisti deste destino"
+                State.lastBlocked = { pos = pos, t = os.clock() }
                 return false
             end
-            State.status = ("Preso no caminho: subindo e tentando de novo (%d/3)"):format(nudges)
-            flySetGoal(root.Position + Vector3.new(0, 12, 0))
-            local t1 = os.clock()
-            while alive() and Fly.active and os.clock() - t1 < 1.5 do task.wait(0.05) end
+            local here = root.Position
+            local top = Flow.obstacleTop(here, pos)
+            -- sem raycast (barreira invisivel ou executor sem Raycast): sobe cada vez mais alto as cegas
+            local cruise = top and (top + 12) or (here.Y + ({ 25, 70, 150 })[nudges])
+            State.status = ("Preso no caminho: passando por cima (%.0f st de altura, tentativa %d/3)"):format(cruise - here.Y, nudges)
+            State.overRoutes = (State.overRoutes or 0) + 1
+            for _, wp in ipairs(Flow.overRoute(here, pos, math.min(cruise, here.Y + 800))) do
+                if not Flow.flyLeg(wp, alive, 25) then break end
+            end
             flySetGoal(pos)
-            bestAt = os.clock()
+            bestD, bestAt = math.huge, os.clock()
+            limit += 30 -- a volta por cima conta tempo extra
         end
         if os.clock() - t0 > limit then State.status = "Viagem demorou demais: tentando outra coisa"; return false end
         task.wait(0.05)
@@ -1598,11 +1664,37 @@ local function approachMob(hum, root, mobRoot)
     if Fly.air() then
         flySetFollow(mobRoot, root.Position)
         local t0 = os.clock()
+        local limit = math.max(20, Flow.travelLimit((mobRoot.Position - root.Position).Magnitude, Fly.speed))
+        local bestD, bestAt, tries = math.huge, os.clock(), 0
         while farmAlive() and Fly.active and mobRoot.Parent do
             State.loopBeat = os.clock()
             if farmLowHealth(hum) then return false end
-            if (mobRoot.Position - root.Position).Magnitude <= attackRange() then return true end
-            if os.clock() - t0 > 20 then return false end
+            local d = (mobRoot.Position - root.Position).Magnitude
+            if d <= attackRange() then return true end
+            if os.clock() - t0 > limit then return false end
+            if d < bestD - 2 then
+                bestD, bestAt = d, os.clock()
+            elseif os.clock() - bestAt > 5 then
+                -- barreira no caminho ate o mob: passa por cima (mesma rota do flyTo), depois volta a seguir
+                tries += 1
+                if tries > 2 then
+                    State.status = "Barreira entre voce e o mob: desisti dele"
+                    State.lastBlocked = { pos = mobRoot.Position, t = os.clock() }
+                    return false
+                end
+                local here, there = root.Position, mobRoot.Position
+                local top = Flow.obstacleTop(here, there)
+                local cruise = top and (top + 12) or (here.Y + ({ 40, 120 })[tries])
+                State.status = ("Barreira no caminho: passando por cima (%.0f st, tentativa %d/2)"):format(cruise - here.Y, tries)
+                State.overRoutes = (State.overRoutes or 0) + 1
+                for _, wp in ipairs(Flow.overRoute(here, there + Vector3.new(0, 10, 0), math.min(cruise, here.Y + 800))) do
+                    if not Flow.flyLeg(wp, farmAlive, 25) then break end
+                end
+                if not mobRoot.Parent then return false end
+                flySetFollow(mobRoot, root.Position)
+                bestD, bestAt = math.huge, os.clock()
+                limit += 30
+            end
             task.wait(0.05)
         end
         return false
@@ -3465,7 +3557,8 @@ local function scanMobs(myPos, questMobs)
             local base = mobType(model)
             State.mobMemory[base] = { pos = root.Position, t = os.clock() }
             local entry = { model = model, hum = h, root = root, d = d, hp = h.Health }
-            if questMobs and #questMobs > 0 and d <= questMax and (table.find(questMobs, base) or nameMatches(model.Name, questMobs)) then
+            if questMobs and #questMobs > 0 and d <= questMax and Flow.reachable(base)
+                and (table.find(questMobs, base) or nameMatches(model.Name, questMobs)) then
                 table.insert(quest, entry)
             end
             local manual = CONFIG.Farm.TargetNames
@@ -3651,6 +3744,12 @@ local function refreshQuestInfo()
     end
     local stallMin = CONFIG.Quest.StallMinutes
     State.questStalled = anyOpen and stallMin > 0 and newest ~= nil and now - newest > stallMin * 60
+    -- todas as quests abertas pedem mobs que nao da para alcancar: tambem libera o quadro
+    local allBlocked = anyOpen
+    for _, q in ipairs(list) do
+        if q.cur < q.max and (not q.mob or Flow.reachable(q.mob)) then allBlocked = false end
+    end
+    if allBlocked then State.questStalled = true end
     -- quest de boss: confere as ofertas a cada leitura (2 s); so com o sistema de quests do jogo
     State.bossWanted = false
     if Native.questsUsable() and CONFIG.Quest.BossPriority then
@@ -3685,9 +3784,19 @@ local function refreshQuestInfo()
 end
 
 -- Onde procurar o mob da quest: o tipo lembrado mais perto entre os que faltam.
+-- Mob atras de uma barreira que nem por cima deu: fica de lado por 3 min (a quest dele conta como parada).
+function Flow.markUnreachable(kind)
+    if not kind then return end
+    State.unreachable[kind] = os.clock() + 180
+    State.mobMemory[kind] = nil
+    notify(("Nao consegui chegar ate %s (barreira do jogo). Pulo esse mob por 3 min."):format(kind))
+end
+function Flow.reachable(kind) return (State.unreachable[kind] or 0) <= os.clock() end
+
 local function rememberedQuestMob(myPos, mobs)
     local best, bestD
     for _, m in ipairs(mobs) do
+        if not Flow.reachable(m) then continue end
         if not State.mobMemory[m] then -- nunca visto: usa o ponto de spawn do jogo, se houver
             local pts, near, nd = Native.spawnPoints(m), nil, nil
             for _, p in ipairs(pts) do
@@ -3877,7 +3986,9 @@ function Flow.farmStep()
     elseif action == "FARM_QUEST" or action == "FARM_ANY" then
         local t = (action == "FARM_QUEST") and scan.quest or scan.general
         local maxDist = (action == "FARM_QUEST") and CONFIG.Farm.QuestSearchDistance or CONFIG.Farm.MaxTargetDistance
+        local b0 = State.lastBlocked
         fightTarget(t.model, t.hum, t.root, maxDist)
+        if State.lastBlocked ~= b0 then Flow.markUnreachable(mobType(t.model)) end
         if farmAlive() then
             waitWhile(rng:NextNumber(0.3, 0.8), farmAlive) -- tempo para o drop aparecer
             collectNearbyLoot(farmAlive)
@@ -3890,7 +4001,9 @@ function Flow.farmStep()
         end
     elseif action == "SEEK_QUEST" then
         State.status = "Procurando " .. qm
+        local b0 = State.lastBlocked
         goNear(mem.pos, 10, farmAlive)
+        if State.lastBlocked ~= b0 then Flow.markUnreachable(qm) end
         if State.mobMemory[qm] == mem then State.mobMemory[qm] = nil end -- chegou e nao achou: esquece
     else
         collectNearbyLoot(farmAlive)
@@ -4519,7 +4632,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v13  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v14  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -5330,6 +5443,14 @@ local function runHub()
         dropdownP(c, "Como ir", "Voar e Teleporte atravessam paredes", "Farm.MoveMode", { "Fly", "Teleport", "Walk" },
             { "Voar", "Teleporte", "Andar" })
         toggleP(c, "Atravessar paredes (noclip)", "Colisao desligada enquanto farma", "Move.Noclip")
+        info(c, function()
+            local own = State.netOwner == false and "SERVIDOR (noclip nao vale agora)" or (State.netOwner and "voce" or "?")
+            local blocked = {}
+            for k, t in pairs(State.unreachable) do if t > os.clock() then table.insert(blocked, k) end end
+            return ("Noclip: %s | fisica do personagem: %s\nPassagens por cima de barreira: %d%s"):format(
+                State.noclipOn and "ligado" or "desligado", own, State.overRoutes or 0,
+                #blocked > 0 and ("\nMobs atras de barreira (pulados 3 min): " .. table.concat(blocked, ", ")) or "")
+        end)
         sliderP(c, "Teleporte: tamanho do salto", "0 = direto (mais arriscado)", "Move.TpStep", 0, 200, 5, " st")
         sliderP(c, "Teleporte: tempo entre saltos", nil, "Move.TpDelay", 0.05, 1, 0.05, " s")
         sliderP(c, "Velocidade do voo", "Andar normal = 16", "Farm.FlySpeed", 16, 150, 1, " st/s")
@@ -5794,7 +5915,7 @@ local function runHub()
         if pdata then connect(pdata.DescendantAdded, function() Native.weaponPoke = true end) end
         Native.weaponLoop()
     end)
-    notify("Ascendia Hub v13 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v14 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

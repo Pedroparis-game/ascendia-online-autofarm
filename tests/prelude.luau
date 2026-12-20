@@ -71,6 +71,7 @@ local Color3 = {
     new = function(r, g, b) return setmetatable({ R = r, G = g, B = b }, mt("Color3")) end,
 }
 
+local RaycastParams = { new = function() return {} end }
 local Enum = setmetatable({}, { __index = function(t, enumName)
     local items = setmetatable({}, { __index = function(it, itemName)
         local tok = setmetatable({ Name = itemName, EnumType = enumName }, { __type = "EnumItem", __tostring = function() return "Enum." .. enumName .. "." .. itemName end })

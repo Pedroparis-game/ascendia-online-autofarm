@@ -561,6 +561,48 @@ SIM.onMouseDown = function(x, y)
     if targets[1] then SIM.m1Hits += 1; WORLD.damageMob(targets[1]) end
 end
 
+-- Barreiras (paredes/penhascos) para o raycast e para o "servidor" que segura o personagem fora delas.
+-- SIM.walls = { { min = V3, max = V3, invisible = bool } }; invisivel = o raycast nao ve (barreira sem forma).
+SIM.walls = {}
+local function segBox(o, d, mn, mx)
+    local tmin, tmax = 0, 1
+    for _, ax in ipairs({ "X", "Y", "Z" }) do
+        local oo, dd, lo, hi = o[ax], d[ax], mn[ax], mx[ax]
+        if math.abs(dd) < 1e-9 then
+            if oo < lo or oo > hi then return nil end
+        else
+            local t1, t2 = (lo - oo) / dd, (hi - oo) / dd
+            if t1 > t2 then t1, t2 = t2, t1 end
+            tmin, tmax = math.max(tmin, t1), math.min(tmax, t2)
+            if tmin > tmax then return nil end
+        end
+    end
+    return tmin
+end
+INST[workspace].extra.Raycast = function(_, origin, dir, params)
+    SIM.raycasts = (SIM.raycasts or 0) + 1
+    local best
+    for _, w in ipairs(SIM.walls) do
+        if not w.invisible then
+            local t = segBox(origin, dir, w.min, w.max)
+            if t and (not best or t < best) then best = t end
+        end
+    end
+    -- chao em y = 0 (so para raios que descem)
+    if dir.Y < 0 and origin.Y > 0 and origin.Y + dir.Y < 0 then
+        local t = origin.Y / -dir.Y
+        if not best or t < best then best = t end
+    end
+    return best and { Position = origin + dir * best } or nil
+end
+WORLD.insideWall = function(p, pad)
+    for _, w in ipairs(SIM.walls) do
+        if p.X >= w.min.X - pad and p.X <= w.max.X + pad and p.Y >= w.min.Y - pad and p.Y <= w.max.Y + pad
+            and p.Z >= w.min.Z - pad and p.Z <= w.max.Z + pad then return true end
+    end
+    return false
+end
+
 local function runSim(seconds)
     local dt = 1 / 30
     local stop = SIM.time + seconds
@@ -572,6 +614,15 @@ local function runSim(seconds)
         if not SIM.freezeWorld then worldStep(dt); if WORLD.chestTick then WORLD.chestTick() end end
         heartbeat:Fire(dt)
         if SIM.pinPos then root.CFrame = CFrame.new(SIM.pinPos) end -- servidor puxando o personagem de volta
+        -- servidor com a fisica do personagem: nunca deixa entrar na parede (o noclip do cliente nao vale)
+        if #SIM.walls > 0 then
+            if WORLD.insideWall(root.Position, 1.5) then
+                SIM.wallPushes = (SIM.wallPushes or 0) + 1
+                if SIM.lastFree then root.CFrame = CFrame.new(SIM.lastFree) end
+            else
+                SIM.lastFree = root.Position
+            end
+        end
         local ready, rest = {}, {}
         for _, th in ipairs(SIM.threads) do
             if th.wake <= SIM.time then table.insert(ready, th) else table.insert(rest, th) end

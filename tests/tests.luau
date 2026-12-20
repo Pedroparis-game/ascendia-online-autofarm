@@ -499,6 +499,7 @@ do
 end
 
 -- 9d) Preso (servidor puxa de volta): sobe, tenta de novo e desiste sem travar
+-- (v14: cada tentativa passa por cima e ganha +30 s de viagem; desistir em ate ~50 s continua sem travar)
 local stuck0 = State.stuckCount or 0
 local result, finished = nil, false
 SIM.pinPos = root.Position
@@ -515,7 +516,7 @@ T.Fly.active = false
 runSim(0.5)
 check(("preso: subiu e tentou de novo %d vezes e desistiu em %.0f s (limite da viagem)"):format(
     (State.stuckCount or 0) - stuck0, tookStuck or -1),
-    finished and result == false and (State.stuckCount or 0) - stuck0 >= 2 and tookStuck <= 22)
+    finished and result == false and (State.stuckCount or 0) - stuck0 >= 2 and tookStuck <= 55)
 
 -- 9e) Morte: solta o voo, espera, e volta a farmar quando a vida volta
 CONFIG.Safety.MaxDeaths = 0
@@ -890,6 +891,50 @@ do
     spear.Parent = char
     CONFIG.Native.EquipLearned = nil
     runSim(4)
+end
+
+-- 16) v14: parede que o jogo segura (o noclip do cliente nao passa): o hub vai POR CIMA
+do
+    local FL = T.Flow
+    local r = FL.overRoute(Vector3.new(0, 5, 0), Vector3.new(100, 8, 0), 130)
+    check("barreira: rota sobe na vertical, atravessa no alto e depois desce",
+        r[1] == Vector3.new(0, 130, 0) and r[2] == Vector3.new(100, 130, 0))
+    T.setFarming(false)
+    runSim(1)
+    CONFIG.Farm.MoveMode = "Fly"
+    local function travel(goal, seconds)
+        local done, ok = false, false
+        task.spawn(function() ok = T.goNear(goal, 4, function() return true end); done = true end)
+        local t0 = SIM.time
+        while not done and SIM.time - t0 < seconds do runSim(0.5) end
+        T.Fly.active = false
+        return ok, SIM.time - t0
+    end
+    -- 1) penhasco visivel (o raycast acha o topo em y=120)
+    SIM.walls = { { min = Vector3.new(150, -10, -400), max = Vector3.new(160, 120, 400) } }
+    root.CFrame = CFrame.new(100, 5, 0); SIM.lastFree = nil
+    local or0, push0 = State.overRoutes or 0, SIM.wallPushes or 0
+    local ok1, t1 = travel(Vector3.new(240, 5, 0), 90)
+    check(("barreira: passou por cima do penhasco em %.0f s (empurroes do servidor: %d)"):format(t1, (SIM.wallPushes or 0) - push0),
+        ok1 and root.Position.X > 230 and (State.overRoutes or 0) > or0, ("pos=%.0f,%.0f status=%s"):format(root.Position.X, root.Position.Y, State.status))
+    -- 2) barreira invisivel ao raycast: sobe as cegas cada vez mais alto ate passar
+    SIM.walls = { { min = Vector3.new(150, -10, -400), max = Vector3.new(160, 90, 400), invisible = true } }
+    root.CFrame = CFrame.new(100, 5, 0); SIM.lastFree = nil
+    local ok2, t2 = travel(Vector3.new(240, 5, 0), 150)
+    check(("barreira invisivel: subiu as cegas e passou em %.0f s"):format(t2), ok2 and root.Position.X > 230,
+        ("pos=%.0f,%.0f status=%s"):format(root.Position.X, root.Position.Y, State.status))
+    -- 3) barreira sem fim (mais alta que tudo): desiste e marca o destino como bloqueado, sem travar
+    SIM.walls = { { min = Vector3.new(150, -10, -400), max = Vector3.new(160, 5000, 400) } }
+    root.CFrame = CFrame.new(100, 5, 0); SIM.lastFree = nil
+    local b0 = State.lastBlocked
+    local ok3, t3 = travel(Vector3.new(240, 5, 0), 200)
+    check(("barreira sem fim: desistiu em %.0f s e marcou o destino"):format(t3), not ok3 and State.lastBlocked ~= b0 and t3 < 190)
+    FL.markUnreachable("Yeti")
+    check("barreira: mob atras dela fica de lado por um tempo", FL.reachable("Yeti") == false and FL.reachable("Slime") == true)
+    State.unreachable.Yeti = nil
+    SIM.walls = {}
+    root.CFrame = CFrame.new(0, 5, 0)
+    runSim(1)
 end
 
 CONFIG.Quest.OnlyQuestMobs = false
