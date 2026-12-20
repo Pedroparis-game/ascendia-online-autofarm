@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v12 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v13 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 12,
+    Version = 13,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -50,6 +50,9 @@ local DEFAULT_CONFIG = {
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
         TargetPriority = "Nearest", -- "Nearest" (mais perto) | "LowestHP" (menos vida)
         AutoEquip = true,           -- equipa a arma sozinho (Tool da mochila ou botao Unsheathe/Equip)
+        AutoBestWeapon = true,      -- troca sozinho para a melhor arma do inventario assim que ela aparece
+        WeaponMeleeOnly = true,     -- melhor arma so entre as corpo a corpo (espadas); desligado inclui as de tiro
+        WeaponPriority = {},        -- nomes em ordem de preferencia (opcional; vence o calculo automatico)
         FarmOthersWhenNoQuestMob = false, -- sem mob da quest por perto, bate no que tiver (so vale com Quest.OnlyQuestMobs desligado)
         QuestSearchDistance = 1500, -- ate onde procura o mob da quest
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
@@ -145,6 +148,7 @@ local DEFAULT_CONFIG = {
         ReachHook = true, -- golpe acerta o alvo dentro de Reach studs (de cima), em vez da caixa na frente
         Reach = 12,
         UseInterval = 0.1, -- s entre chamadas de Use (o proprio jogo segura o cooldown; o script publico usa 0,05)
+        EquipLearned = nil, -- pedido de equipar arma aprendido quando voce equipa uma no inventario: { event, data }
     },
     Keys = { Toggle = "F6", Minimize = "RightControl", Panic = "Delete", Unload = "End" },
     UI = { Scale = 0.9, Accent = "Roxo", StartMinimized = false, Notifications = true, Hud = true,
@@ -175,13 +179,13 @@ local FEATURES = {
     "Attack", "Skill1", "Skill2", "Skill3", "Skill4",
     "QuestAccept", "QuestTurnIn", "FloorUp",
     "RollRace", "RollLineage", "RollBlessing", "RedeemCode",
-    "Collect", "Craft", "Mount",
+    "Collect", "Craft", "Mount", "EquipWeapon",
 }
 -- Que argumentos sao trocados na hora de repetir a chamada.
 local FEATURE_RULES = {
     Attack = { target = true }, Skill1 = { target = true }, Skill2 = { target = true },
     Skill3 = { target = true }, Skill4 = { target = true },
-    Collect = { loot = true }, RedeemCode = { code = true },
+    Collect = { loot = true }, RedeemCode = { code = true }, EquipWeapon = { weapon = true },
 }
 -- Intervalo minimo entre duas chamadas da mesma funcao (segundos).
 local FEATURE_MIN_INTERVAL = {
@@ -490,6 +494,95 @@ function QuestMachine.pickAbandon(active, bossMob)
     return drop
 end
 
+-- Melhor arma. Os campos do perfil (Data.Weapons.GetByName) nao foram medidos: o "poder" vem do maior numero
+-- com dano/attack/power no nome; sem isso, raridade (escala comum de jogos, suposta) e por fim nivel. Pura.
+local WEAPON_RARITY = { common = 1, uncommon = 2, rare = 3, epic = 4, legendary = 5, mythic = 6, mythical = 6,
+    divine = 7, celestial = 7, secret = 8 }
+function QuestMachine.weaponPower(profile)
+    if type(profile) ~= "table" then return nil end
+    local dmg
+    local function scan(t, depth)
+        for k, v in pairs(t) do
+            if type(k) == "string" then
+                local l = string.lower(k)
+                if type(v) == "number" and v == v and v < 1e9 and (string.find(l, "damage", 1, true) or l == "dmg"
+                    or string.find(l, "attack", 1, true) or l == "power") and not string.find(l, "speed", 1, true)
+                    and not string.find(l, "cooldown", 1, true) then
+                    dmg = math.max(dmg or v, v)
+                elseif type(v) == "table" and depth < 2 then
+                    scan(v, depth + 1)
+                end
+            end
+        end
+    end
+    scan(profile, 0)
+    local rarity, level = 0, 0
+    for k, v in pairs(profile) do
+        if type(k) == "string" then
+            local l = string.lower(k)
+            if type(v) == "string" and (l == "rarity" or l == "tier" or l == "grade") then
+                rarity = WEAPON_RARITY[string.lower(v)] or 0
+            elseif type(v) == "number" and (l == "levelrequirement" or l == "level" or l == "requiredlevel" or l == "minlevel") then
+                level = v
+            end
+        end
+    end
+    return { dmg = dmg, rarity = rarity, level = level, ranged = profile.Projectile ~= nil }
+end
+-- a melhor que b? priority = lista de nomes do usuario (primeiro = melhor). Pura.
+function QuestMachine.weaponBetter(a, b, priority)
+    local pa, pb = table.find(priority or {}, a.name), table.find(priority or {}, b.name)
+    if pa or pb then return pa ~= nil and (pb == nil or pa < pb) end
+    local wa, wb = a.power or {}, b.power or {}
+    if wa.dmg and wb.dmg and wa.dmg ~= wb.dmg then return wa.dmg > wb.dmg end
+    if (wa.dmg ~= nil) ~= (wb.dmg ~= nil) then return wa.dmg ~= nil end
+    if (wa.rarity or 0) ~= (wb.rarity or 0) then return (wa.rarity or 0) > (wb.rarity or 0) end
+    if (wa.level or 0) ~= (wb.level or 0) then return (wa.level or 0) > (wb.level or 0) end
+    return false
+end
+-- Escolhe a melhor entre as que o jogador tem e pode usar. Pura.
+function QuestMachine.pickWeapon(list, opts)
+    local best
+    for _, w in ipairs(list) do
+        local p = w.power or {}
+        local usable = not (opts.meleeOnly and p.ranged) and not (opts.level and (p.level or 0) > opts.level)
+            and not (opts.blocked and opts.blocked[w.name])
+        if usable and (not best or QuestMachine.weaponBetter(w, best, opts.priority)) then best = w end
+    end
+    return best
+end
+-- Pedido aprendido: copia os dados trocando o nome da arma por um marcador; so tipos simples (vai para o JSON). Pura.
+function QuestMachine.weaponTemplate(data, name)
+    local found = false
+    local function copy(v, depth)
+        if type(v) == "string" then
+            if v == name then found = true; return { __weapon = true } end
+            return v
+        elseif type(v) == "number" or type(v) == "boolean" then
+            return v
+        elseif type(v) == "table" and depth < 4 then
+            local out = {}
+            for k, x in pairs(v) do
+                if type(k) ~= "string" and type(k) ~= "number" then return nil end
+                local c = copy(x, depth + 1)
+                if c == nil then return nil end
+                out[k] = c
+            end
+            return out
+        end
+        return nil
+    end
+    local t = copy(data, 0)
+    return found and t or nil
+end
+function QuestMachine.weaponFill(template, name)
+    if type(template) ~= "table" then return template end
+    if template.__weapon then return name end
+    local out = {}
+    for k, v in pairs(template) do out[k] = QuestMachine.weaponFill(v, name) end
+    return out
+end
+
 -- Altura adaptativa sobre o mob. ev: "nodamage" (nao acertamos) | "hurt" (levamos dano). Pura.
 function QuestMachine.adaptHeight(h, ev, minH, maxH)
     if ev == "nodamage" then return math.max(minH, h - 1.5) end
@@ -630,6 +723,7 @@ local function loadProfile(name)
         data.Version = 11
     end
     if data.Version == 11 then data.Version = 12 end -- v11 -> v12: so campos novos (terminar todas, boss)
+    if data.Version == 12 then data.Version = 13 end -- v12 -> v13: so campos novos (melhor arma)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -805,6 +899,7 @@ function Codec.decode(e, ctx)
     end
     if t == "Loot" then return ctx and ctx.loot, ctx ~= nil and ctx.loot ~= nil end
     if t == "Code" then return ctx and ctx.code, ctx ~= nil and ctx.code ~= nil end
+    if t == "Weapon" then return ctx and ctx.weapon, ctx ~= nil and ctx.weapon ~= nil end
     return nil, false
 end
 
@@ -1110,6 +1205,8 @@ bindEntry = function(entry, feature)
             enc = { __t = (h.kind == "CFrame") and "TargetCF" or "TargetPos" }
         elseif rules.loot and h and h.worldInst then
             enc = { __t = "Loot" }
+        elseif rules.weapon and type(entry.raw[i]) == "string" and Learn.isWeapon and Learn.isWeapon(entry.raw[i]) then
+            enc = { __t = "Weapon" }
         elseif rules.code and type(entry.raw[i]) == "string" and not codeUsed then
             enc = { __t = "Code" }
             codeUsed = true
@@ -1760,7 +1857,7 @@ end
 -- O codigo aqui e proprio; nada foi medido por este projeto: cada peca e opcional e validada em runtime,
 -- e sem ela o hub volta ao caminho antigo (botao/Tool/clique e quadro pela tela).
 ------------------------------------------------------------------------------------------------
-local Native = { ok = false, questsOk = false, status = "procurando modulos do jogo...", backoff = {} }
+local Native = { ok = false, questsOk = false, status = "procurando modulos do jogo...", backoff = {}, recentReqs = {} }
 
 local function nativeRequire(parent, path)
     local cur = parent
@@ -1785,6 +1882,7 @@ function Native.init()
     Native.StateSvc = nativeRequire(mods, { "Packages", "StateService" })
     Native.Quests = nativeRequire(mods, { "Data", "Quests" })
     Native.Mobs = nativeRequire(mods, { "Data", "Mobs" }) -- GetByName(mob).boss/.miniboss (script publico)
+    Native.Weapons = nativeRequire(mods, { "Data", "Weapons" }) -- GetByName(arma) -> perfil (script publico)
     Native.Net = nativeRequire(mods, { "Packages", "NetRay" })
     Native.ok = Native.Weapon ~= nil and type(Native.Weapon.Use) == "function"
     local q, net = Native.Quests, Native.Net
@@ -1897,12 +1995,203 @@ function Native.installRequestWatch()
             if okN and name == "WeaponRequest" then
                 if data.Request == "Use" then Native.count("sent")
                 elseif data.Request == "HitConfirm" then Native.count("hitsent") end
+            elseif okN and type(name) == "string" and not Native.equipping then
+                -- ultimos pedidos do proprio jogo (so na memoria): para aprender o "equipar arma" quando voce troca
+                table.insert(Native.recentReqs, 1, { name = name, obj = obj, data = data, t = os.clock() })
+                if #Native.recentReqs > 20 then table.remove(Native.recentReqs) end
             end
         end
         return original(obj, data, ...)
     end
     cls.Request = wrapper
     Native.reqHooked = { obj = cls, original = original, wrapper = wrapper }
+end
+
+-- Melhor arma ------------------------------------------------------------------------------------
+Native.weaponCache = {}
+function Native.weaponProfile(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local c = Native.weaponCache[name]
+    if c ~= nil then return c or nil end
+    local W, prof = Native.Weapons, false
+    if type(W) == "table" and type(W.GetByName) == "function" then
+        local ok, p = pcall(W.GetByName, name)
+        if ok and type(p) == "table" then prof = p end
+    end
+    Native.weaponCache[name] = prof
+    return prof or nil
+end
+Learn.isWeapon = function(s) return Native.weaponProfile(s) ~= nil end
+
+-- Arma equipada: Data.Equipment.Weapon (StringValue, visto no script publico) ou a Tool na mao.
+function Native.equipmentValue()
+    local data = LocalPlayer:FindFirstChild("Data")
+    local eq = data and data:FindFirstChild("Equipment")
+    local w = eq and eq:FindFirstChild("Weapon")
+    return w and w:IsA("ValueBase") and w or nil
+end
+function Native.currentWeapon()
+    local v = Native.equipmentValue()
+    if v and type(v.Value) == "string" and v.Value ~= "" then return v.Value end
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    return tool and tool.Name or nil
+end
+
+-- Armas que o jogador tem. O lugar do inventario nao foi medido: vale Tool na mochila/mao e qualquer item
+-- dentro de Player.Data cujo nome (ou valor de texto) o jogo reconhece como arma (Data.Weapons.GetByName).
+function Native.ownedWeapons()
+    local out, seen = {}, {}
+    local function add(n, src)
+        if type(n) ~= "string" or seen[n] then return end
+        local prof = Native.weaponProfile(n)
+        if prof then
+            seen[n] = true
+            table.insert(out, { name = n, power = QuestMachine.weaponPower(prof), src = src })
+        end
+    end
+    for _, holder in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+        for _, t in ipairs(holder and holder:GetChildren() or {}) do
+            if t:IsA("Tool") then add(t.Name, "tool") end
+        end
+    end
+    local data = LocalPlayer:FindFirstChild("Data")
+    if data then
+        local n = 0
+        for _, d in ipairs(data:GetDescendants()) do
+            n += 1
+            if n > 4000 then break end
+            add(d.Name, "dados")
+            if d:IsA("StringValue") then add(d.Value, "dados") end
+        end
+    end
+    return out
+end
+
+function Native.bestWeapon()
+    local f = CONFIG.Farm
+    local lv = select(3, Native.questFolders())
+    Native.weaponBlocked = Native.weaponBlocked or {}
+    local blocked = {}
+    for n, t in pairs(Native.weaponBlocked) do if t > os.clock() then blocked[n] = true end end
+    local owned = Native.ownedWeapons()
+    return QuestMachine.pickWeapon(owned, { meleeOnly = f.WeaponMeleeOnly, priority = f.WeaponPriority,
+        level = lv and tonumber(lv.Value) or nil, blocked = blocked }), owned
+end
+
+-- Voce trocou de arma na mao: procura nos ultimos pedidos do jogo o que levava o nome da arma nova e guarda.
+function Native.learnEquip(newName)
+    if Native.equipping or type(newName) ~= "string" or not Native.weaponProfile(newName) then return end
+    for _, r in ipairs(Native.recentReqs) do
+        if os.clock() - r.t <= 4 then
+            local tpl = QuestMachine.weaponTemplate(r.data, newName)
+            if tpl then
+                CONFIG.Native.EquipLearned = { event = r.name, data = tpl }
+                Native.equipReq = r.obj
+                Native.weaponBlocked, State.weaponFail = {}, nil -- agora da para tentar as que falharam
+                markDirty()
+                State.equipLearnMiss = nil
+                notify(("Aprendi a equipar arma pelo pedido '%s' do jogo."):format(r.name))
+                return
+            end
+        end
+    end
+    local names = {}
+    for _, r in ipairs(Native.recentReqs) do if os.clock() - r.t <= 4 then table.insert(names, r.name) end end
+    State.equipLearnMiss = #names > 0 and ("pedidos sem o nome da arma: " .. table.concat(names, ", ")) or "nenhum pedido visto na troca"
+end
+
+-- Equipa a arma 'name': Tool da mochila -> pedido aprendido -> remote gravado (aba Aprender). Confere no fim.
+function Native.equipWeapon(name)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local tool = bp and bp:FindFirstChild(name)
+    local how
+    Native.equipping = true
+    if hum and tool and tool:IsA("Tool") then
+        local old = char:FindFirstChildOfClass("Tool")
+        if old then old.Parent = bp end
+        hum:EquipTool(tool)
+        how = "Tool"
+    elseif CONFIG.Native.EquipLearned and Native.Net then
+        local L = CONFIG.Native.EquipLearned
+        if not Native.equipReq or (pcall(function() return Native.equipReq.Name end) and Native.equipReq.Name ~= L.event) then
+            local ok, req = pcall(function() return Native.Net:RegisterRequestEvent(L.event, { timeout = 8 }) end)
+            Native.equipReq = ok and type(req) == "table" and req or nil
+        end
+        if Native.equipReq then
+            Native.request(Native.equipReq, QuestMachine.weaponFill(L.data, name), 8)
+            how = "pedido " .. L.event
+        end
+    elseif Remotes.has("EquipWeapon") then
+        Remotes.fireWait("EquipWeapon", { weapon = name }, 5)
+        how = "remote gravado"
+    end
+    if not how then
+        Native.equipping = false
+        return false, "nao sei equipar: equipe uma arma no inventario uma vez para o hub aprender"
+    end
+    local function done()
+        return Native.currentWeapon() == name or (how == "Tool" and tool.Parent == LocalPlayer.Character)
+    end
+    local t0 = os.clock()
+    while os.clock() - t0 < 3 and not done() do task.wait(0.2) end
+    Native.equipping = false
+    if done() then return true, how end
+    return false, "o jogo nao trocou (" .. how .. ")"
+end
+
+-- Laco: a cada 3 s (e quando algo entra na mochila/dados) confere se ha arma melhor que a da mao e troca.
+function Native.weaponTick()
+    if not CONFIG.Farm.AutoBestWeapon then State.weaponStatus = "desligado"; return end
+    local cur = Native.currentWeapon()
+    if cur ~= Native.lastWeaponSeen then
+        if Native.lastWeaponSeen ~= nil and cur and not Native.equipping then pcall(Native.learnEquip, cur) end
+        Native.lastWeaponSeen = cur
+    end
+    if type(Native.Weapons) ~= "table" then State.weaponStatus = "Data.Weapons do jogo nao achado"; return end
+    local best, owned = Native.bestWeapon()
+    State.weaponOwned = owned
+    if not best then State.weaponStatus = ("%d armas no inventario, nenhuma usavel"):format(#owned); return end
+    State.bestWeapon = best.name
+    local curW = cur and { name = cur, power = QuestMachine.weaponPower(Native.weaponProfile(cur)) }
+    local char = LocalPlayer.Character
+    local inHand = char and char:FindFirstChild(best.name)
+    if cur == best.name or (inHand and inHand:IsA("Tool")) or (curW and not QuestMachine.weaponBetter(best, curW, CONFIG.Farm.WeaponPriority)) then
+        local f = State.weaponFail
+        if f and f.untilT > os.clock() then
+            State.weaponStatus = ("melhor: %s, mas %s (tento de novo em %ds)"):format(f.name, f.why, math.ceil(f.untilT - os.clock()))
+        else
+            State.weaponStatus = ("na mao a melhor: %s"):format(tostring(cur))
+        end
+        return
+    end
+    State.weaponStatus = ("trocando %s -> %s"):format(tostring(cur), best.name)
+    local ok, why = Native.equipWeapon(best.name)
+    if ok then
+        State.weaponSwaps = (State.weaponSwaps or 0) + 1
+        State.weaponFail = nil
+        Native.lastWeaponSeen = best.name
+        CONFIG.Farm.CalibratedInterval = nil -- arma nova pode ter outro ritmo: o modo Auto mede de novo
+        State.calib = nil
+        State.weaponStatus = ("equipada a melhor: %s (%s)"):format(best.name, why)
+        notify("Arma melhor equipada: " .. best.name)
+    else
+        Native.weaponBlocked[best.name] = os.clock() + 60
+        State.weaponFail = { name = best.name, why = why, untilT = os.clock() + 60 }
+        State.weaponStatus = ("melhor: %s, mas %s"):format(best.name, why)
+        warnOnce("weapon" .. best.name, "Melhor arma " .. best.name .. ": " .. why)
+    end
+end
+function Native.weaponLoop()
+    while State.running do
+        pcall(Native.weaponTick)
+        local t0 = os.clock()
+        task.wait(1) -- no maximo 1 conferencia por segundo, mesmo com muitos itens chegando
+        while State.running and os.clock() - t0 < 3 and not Native.weaponPoke do task.wait(0.25) end
+        Native.weaponPoke = false
+    end
 end
 
 function Native.removeHook()
@@ -3201,8 +3490,9 @@ local function ensureWeapon(char, hum)
     if char:FindFirstChildOfClass("Tool") then return end
     local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
     if backpack then
-        for _, t in ipairs(backpack:GetChildren()) do
-            if t:IsA("Tool") and (not CONFIG.Farm.WeaponName or t.Name == CONFIG.Farm.WeaponName) then
+        local best = CONFIG.Farm.AutoBestWeapon and State.bestWeapon and backpack:FindFirstChild(State.bestWeapon)
+        for _, t in ipairs(best and best:IsA("Tool") and { best } or backpack:GetChildren()) do
+            if t:IsA("Tool") and (not CONFIG.Farm.WeaponName or t.Name == CONFIG.Farm.WeaponName or t == best) then
                 hum:EquipTool(t)
                 State.status = "Equipando " .. t.Name
                 task.wait(rng:NextNumber(0.3, 0.6))
@@ -4229,7 +4519,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v12  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v13  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -4999,6 +5289,27 @@ local function runHub()
         toggleP(c, "Equipar arma sozinho", "Tool da mochila ou botao Equip/Unsheathe", "Farm.AutoEquip")
         input(c, "Nome da arma", "Vazio = a primeira", function() return CONFIG.Farm.WeaponName or "" end,
             function(t) CONFIG.Farm.WeaponName = (t ~= "" and t) or nil end, "ex.: Rapier")
+        toggleP(c, "Sempre a melhor arma", "Troca sozinho assim que uma melhor entra no inventario", "Farm.AutoBestWeapon")
+        toggleP(c, "So corpo a corpo", "Escolhe entre espadas; desligado inclui armas de tiro", "Farm.WeaponMeleeOnly")
+        listInputP(c, "Preferencia (opcional)", "Nomes em ordem; vence o calculo", "Farm.WeaponPriority", "ex.: Iron Sword, Rapier")
+        info(c, function()
+            local lines = {}
+            local list = table.clone(State.weaponOwned or {})
+            table.sort(list, function(x, y) return QuestMachine.weaponBetter(x, y, CONFIG.Farm.WeaponPriority) end)
+            for i, w in ipairs(list) do
+                if i > 5 then break end
+                local p = w.power or {}
+                table.insert(lines, ("%s%s: %s%s"):format(w.name == State.bestWeapon and "> " or "  ", w.name,
+                    p.dmg and ("dano " .. p.dmg) or (p.rarity > 0 and ("raridade " .. p.rarity) or ("nivel " .. p.level)),
+                    p.ranged and " (tiro)" or ""))
+            end
+            local L = CONFIG.Native.EquipLearned
+            return ("Arma: %s\nTrocas: %d | Equipar por: %s%s\n%s"):format(State.weaponStatus or "-", State.weaponSwaps or 0,
+                L and ("pedido " .. L.event) or (Remotes.has("EquipWeapon") and "remote gravado" or "Tool (ou troque uma vez na mao)"),
+                State.equipLearnMiss and ("\nAprender: " .. State.equipLearnMiss) or "",
+                #lines > 0 and table.concat(lines, "\n") or "Nenhuma arma reconhecida no inventario")
+        end)
+        button(c, "Esquecer pedido de equipar", function() CONFIG.Native.EquipLearned = nil; Native.equipReq = nil; markDirty() end, "plain")
     end
     do
         local c = card(pCombat, "Skills")
@@ -5476,8 +5787,14 @@ local function runHub()
         pcall(Native.installHook)
         pcall(Native.installRequestWatch)
         notify("Sistemas do jogo: " .. Native.status)
+        -- item novo na mochila ou nos dados do jogador: confere a melhor arma na hora
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then connect(bp.ChildAdded, function() Native.weaponPoke = true end) end
+        local pdata = LocalPlayer:FindFirstChild("Data")
+        if pdata then connect(pdata.DescendantAdded, function() Native.weaponPoke = true end) end
+        Native.weaponLoop()
     end)
-    notify("Ascendia Hub v12 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v13 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

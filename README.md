@@ -1,4 +1,4 @@
-# Ascendia Hub v12 (Ascendia Online, Roblox)
+# Ascendia Hub v13 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,24 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v13 (sempre a melhor espada)
+
+- **Troca sozinho para a melhor arma** assim que ela entra no inventário. O hub confere a cada 3 s e também na hora em que algo novo chega na mochila ou nos dados do jogador.
+- **Como ele mede "melhor":** pelo perfil que o próprio jogo dá para cada arma (`Data.Weapons.GetByName`). Vale o maior número com "damage", "attack" ou "power" no nome; velocidade e cooldown não contam. Sem dano no perfil, vale a raridade e depois o nível. Os nomes desses campos **não foram medidos no jogo**.
+  - Por padrão, escolhe só entre armas **corpo a corpo** (espadas), sem arcos. Isso pode ser desligado em **Combate > Arma > Só corpo a corpo**.
+  - Pula arma de nível maior que o seu.
+  - Em **Preferência**, você pode pôr nomes em ordem. Essa lista vence o cálculo.
+- **Como ele equipa**, nesta ordem:
+  1. se a arma for uma Tool na mochila, coloca na mão;
+  2. senão, usa o **pedido de equipar do próprio jogo**. O hub aprende esse pedido sozinho: basta você **trocar de arma uma vez pela tela do inventário** com o hub aberto. Ele guarda o pedido que levava o nome da arma no perfil;
+  3. senão, usa um remote gravado em Aprender > EquipWeapon.
+  - Até aprender, ele mostra "não sei equipar" no cartão Arma e não fica insistindo.
+  - Se o jogo identificar a arma por um id, em vez do nome, o aprendizado não funciona. O cartão mostra quais pedidos viu na troca.
+- **Onde ele procura o inventário:** Tools na mochila e qualquer item dentro de `Player.Data` cujo nome o jogo reconhece como arma. O lugar exato do inventário não foi medido.
+- Quando troca de arma, ele mede de novo a velocidade de ataque (modo Auto).
+
+Simulação: **177 de 177 testes passaram em 7 execuções seguidas**. No teste novo, sem saber equipar, ele avisou. Depois de uma troca feita "na mão" pela tela, ele aprendeu o pedido. Com Steel Sword, um arco mais forte e uma espada de nível 60 entrando no inventário, ele equipou a **Steel Sword em 0,3 s com 1 pedido só**. **Não testado no jogo.**
 
 ## Novidades da v12 (termina as 3 quests e prioriza boss)
 
@@ -153,7 +171,7 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 |---|---|
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
 | Quest | **Terminar todas antes de voltar, quest parada libera o quadro (min), prioridade de quest de boss, abrir vaga para o boss, boss só quando vivo**, **Rank mínimo (S/A/B...), rank primeiro, aceitar rank menor se faltar, lista de ofertas com rank e nível**, quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
-| Combate | **Veredito do golpe (barra no topo e diagnóstico)**, **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
+| Combate | **Veredito do golpe (barra no topo e diagnóstico)**, **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, **sempre a melhor arma, só corpo a corpo, preferência de armas, lista das armas com dano**, skills (teclas e intervalo) |
 | Movimento | Voar, **teleporte (salto e intervalo)** ou andar, **atravessar paredes**, velocidade do voo, **posição (Auto, em cima, embaixo, de lado) e profundidade embaixo**, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |
 | Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**, **espera máxima de vida**, **anti-travamento**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |

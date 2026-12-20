@@ -833,6 +833,65 @@ do
     local _ = bramble
 end
 
+-- 15) v13: sempre a melhor arma do inventario
+do
+    local wp = QM.weaponPower({ Damage = 12, AttackSpeed = 50, Cooldown = 3 })
+    check("arma: poder vem do dano (velocidade e cooldown nao contam)", wp.dmg == 12, tostring(wp.dmg))
+    check("arma: dano dentro de tabela (Stats.BaseDamage)", QM.weaponPower({ Stats = { BaseDamage = 30 } }).dmg == 30)
+    check("arma: sem dano, usa a raridade", QM.weaponPower({ Rarity = "Legendary" }).rarity == 5)
+    local list = {
+        { name = "A", power = { dmg = 10 } }, { name = "B", power = { dmg = 20 } },
+        { name = "Bow", power = { dmg = 50, ranged = true } }, { name = "Big", power = { dmg = 90, level = 60 } },
+    }
+    check("arma: escolhe a de mais dano, sem arco e sem nivel alto",
+        QM.pickWeapon(list, { meleeOnly = true, level = 10 }).name == "B")
+    check("arma: com tiro liberado escolhe o arco", QM.pickWeapon(list, { meleeOnly = false, level = 10 }).name == "Bow")
+    check("arma: preferencia do usuario vence o calculo",
+        QM.pickWeapon(list, { meleeOnly = true, level = 10, priority = { "A" } }).name == "A")
+    local tpl = QM.weaponTemplate({ Action = "Equip", Item = "Iron Sword", Slot = 1 }, "Iron Sword")
+    local filled = tpl and QM.weaponFill(tpl, "Steel Sword")
+    check("arma: pedido aprendido troca so o nome", filled and filled.Item == "Steel Sword" and filled.Action == "Equip" and filled.Slot == 1)
+    check("arma: pedido sem o nome da arma nao vira molde", QM.weaponTemplate({ Action = "Equip", Id = "x9" }, "Iron Sword") == nil)
+
+    CONFIG.Farm.AutoBestWeapon, CONFIG.Farm.WeaponMeleeOnly = true, true
+    CONFIG.Native.EquipLearned = nil
+    local N = T.Native
+    -- 1) arma melhor chega, mas o hub ainda nao sabe equipar por pedido: avisa e nao insiste
+    WORLD.giveWeapon("Spear")
+    WORLD.giveWeapon("Iron Sword")
+    runSim(5)
+    check(("arma: sem saber equipar, avisa (%s)"):format(tostring(State.weaponStatus)),
+        WORLD.equipped.Value == "Spear" and string.find(tostring(State.weaponStatus), "nao sei equipar", 1, true) ~= nil)
+    -- 2) voce troca uma vez pela tela do inventario: o hub aprende o pedido
+    WORLD.playerEquip("Iron Sword")
+    runSim(5)
+    local L = CONFIG.Native.EquipLearned
+    check(("arma: aprendeu o pedido de equipar (%s)"):format(L and L.event or "nada"), L ~= nil and L.event == "Inventory",
+        tostring(State.equipLearnMiss))
+    -- 3) armas novas entram no inventario: troca sozinho para a melhor usavel (nao o arco, nao a de nivel 60)
+    local req0 = SIM.equipRequests
+    WORLD.giveWeapon("Hunter Bow")
+    WORLD.giveWeapon("Kings Blade")
+    WORLD.giveWeapon("Steel Sword")
+    local t0 = SIM.time
+    while SIM.time - t0 < 8 and WORLD.equipped.Value ~= "Steel Sword" do runSim(0.25) end
+    check(("arma: equipou a Steel Sword em %.1f s"):format(SIM.time - t0), WORLD.equipped.Value == "Steel Sword" and SIM.time - t0 <= 5,
+        WORLD.equipped.Value .. " / " .. tostring(State.weaponStatus))
+    runSim(10)
+    check(("arma: depois de trocar nao fica pedindo de novo (%d pedidos)"):format(SIM.equipRequests - req0), SIM.equipRequests - req0 == 1)
+    -- 4) arma como Tool na mochila (caso o jogo use Tools): equipa pela mochila
+    local rune = Instance.new("Tool"); rune.Name = "Rune Sword"; rune.Parent = backpack
+    runSim(5)
+    check("arma: Tool melhor na mochila vai para a mao", rune.Parent == char, rune.Parent and rune.Parent.Name)
+    -- limpa: volta a lanca na mao para os testes seguintes
+    rune:Destroy()
+    for _, x in ipairs(WORLD.inventory:GetChildren()) do x:Destroy() end
+    WORLD.equipped.Value = "Spear"
+    spear.Parent = char
+    CONFIG.Native.EquipLearned = nil
+    runSim(4)
+end
+
 CONFIG.Quest.OnlyQuestMobs = false
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
 CONFIG.Native.Enabled = false

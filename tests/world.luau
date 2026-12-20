@@ -318,7 +318,13 @@ local HitboxModule = { Spawn = Hitbox.Spawn }
 module("HitboxController", Controllers, HitboxModule)
 -- Classe de pedidos de rede (NetRay.Client.RequestClient): o golpe manda "Use" e, achando alvo, "HitConfirm".
 local RequestClient = {}
-function RequestClient.Request(obj, data) SIM.reqLog = (SIM.reqLog or 0) + 1; return true end
+RequestClient.handlers = {}
+function RequestClient.Request(obj, data)
+    SIM.reqLog = (SIM.reqLog or 0) + 1
+    local h = RequestClient.handlers[obj.Name]
+    if h then return h(data) end
+    return true
+end
 local WeaponReqObj = { Name = "WeaponRequest" }
 local Weapon = {}
 function Weapon.Equip(_) SIM.nativeEquipped = true; SIM.nativeEquips = (SIM.nativeEquips or 0) + 1 end
@@ -500,9 +506,38 @@ local ChestNet = { Request = function(_, data)
     if not reply.ok then SIM.chestRefused += 1; SIM.lastChestRefusal = reply.message end
     return promise(reply)
 end }
+-- Armas (formato inventado para o teste: o jogo real nao foi medido). Perfil por Data.Weapons.GetByName;
+-- equipada em Player.Data.Equipment.Weapon; inventario em Player.Data.Inventory; troca pelo pedido "Inventory".
+local WeaponDefs = {
+    Spear = { Damage = 8, LevelRequirement = 1 },
+    ["Iron Sword"] = { Damage = 14, AttackSpeed = 50, LevelRequirement = 1 },
+    ["Steel Sword"] = { Damage = 22, LevelRequirement = 3 },
+    ["Hunter Bow"] = { Damage = 40, Projectile = { Range = 120 } },
+    ["Kings Blade"] = { Damage = 99, LevelRequirement = 60 },
+    ["Rune Sword"] = { Damage = 30 },
+}
+module("Weapons", Data, { GetByName = function(n) return WeaponDefs[n] end })
+local Equipment = folder("Equipment", PData)
+local EquippedV = Instance.new("StringValue"); EquippedV.Name = "Weapon"; EquippedV.Value = "Spear"; EquippedV.Parent = Equipment
+local Inventory = folder("Inventory", PData)
+WORLD.equipped, WORLD.inventory, SIM.equipRequests = EquippedV, Inventory, 0
+local InventoryReq = setmetatable({ Name = "Inventory" }, { __index = RequestClient })
+RequestClient.handlers.Inventory = function(data)
+    SIM.equipRequests += 1
+    local reply = { ok = false, message = "Not owned" }
+    if data.Action == "Equip" and type(data.Item) == "string" and Inventory:FindFirstChild(data.Item) then
+        EquippedV.Value = data.Item
+        reply = { ok = true }
+    end
+    return promise(reply)
+end
+-- o jogador troca de arma pela tela do inventario (passa pela classe de pedidos, como o jogo)
+WORLD.playerEquip = function(name) return InventoryReq:Request({ Action = "Equip", Item = name }) end
+WORLD.giveWeapon = function(name) local f = Instance.new("Folder"); f.Name = name; f.Parent = Inventory; return f end
 local baseRegister = Net.RegisterRequestEvent
 function Net:RegisterRequestEvent(name, opts)
     if name == "QuestChest" then return ChestNet end
+    if name == "Inventory" then return InventoryReq end
     return baseRegister(self, name, opts)
 end
 

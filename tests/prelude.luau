@@ -151,7 +151,7 @@ local PARENTS = {
 }
 local EVENTS = {
     MouseButton1Click = true, MouseButton2Click = true, MouseButton1Down = true, MouseButton1Up = true, Activated = true,
-    InputBegan = true, InputChanged = true, InputEnded = true, FocusLost = true, DescendantAdded = true,
+    InputBegan = true, InputChanged = true, InputEnded = true, FocusLost = true, DescendantAdded = true, ChildAdded = true,
     DescendantRemoving = true, Heartbeat = true, Stepped = true, Idled = true, CharacterAdded = true, Completed = true, Changed = true, Died = true,
 }
 local DEFAULTS = { Visible = true, Enabled = true, Health = 100, MaxHealth = 100, WalkSpeed = 16, CanCollide = true,
@@ -269,6 +269,7 @@ IMT.__newindex = function(o, k, v)
         d.props.Parent = v
         if v then
             table.insert(INST[v].children, o)
+            if INST[v].props.ChildAdded then INST[v].props.ChildAdded:Fire(o) end
             local anc = v
             while anc do
                 local ad = INST[anc]
