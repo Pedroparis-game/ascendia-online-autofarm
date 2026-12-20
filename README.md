@@ -1,91 +1,110 @@
-# Ascendia Online: Autofarm
+# Ascendia Hub v2 (Ascendia Online, Roblox)
 
-Script Luau em **um único arquivo** para o jogo Roblox
+Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
-Não tem `loadstring` nem link externo: você copia e cola o arquivo no executor.
+Tem janela com abas, modo de aprendizado com spy de remotes e config salva.
 
-> **Aviso honesto:** o risco de ban **nunca é zero**. O script reduz padrões óbvios (delays variados, caminhada em vez de teleporte, pausas, nenhum spam de remote), mas o jogo pode ter anti-cheat no servidor que este projeto não conhece, e o próprio Roblox pode detectar o executor. Use uma conta alternativa.
+> **Aviso honesto:** o risco de ban **nunca é zero**. O hub evita os padrões mais óbvios (delays variados, caminhada em vez de teleporte, pausas, limite de remotes por segundo), mas o jogo pode validar distância, cooldown e dano no servidor de formas que este projeto não conhece. O Roblox também pode detectar o executor. Use uma conta alternativa.
 
-## Como usar
+## Como carregar
 
-1. Abra o Ascendia Online e espere o personagem carregar.
-2. Copie todo o conteúdo de [`src/AscendiaAutofarm.lua`](src/AscendiaAutofarm.lua) e execute no seu executor.
-3. Uma janelinha aparece no lado esquerdo.
-4. Clique em **Escanear (F9)** e abra o console (F9). Ele lista:
-   - os nomes reais dos NPCs/mobs perto de você,
-   - as Tools (armas) que você tem,
-   - os RemoteEvents do jogo.
-5. Digite no campo de alvos os nomes que quer farmar, separados por vírgula (ex.: `Slime, Wolf`). Em branco, ele ataca qualquer NPC com vida que não seja jogador, exceto os nomes em `IgnoreNames`.
-6. Aperte **F6** (ou o botão) para ligar e desligar.
+**Opção 1, sem link:** copie todo o [`src/AscendiaAutofarm.lua`](src/AscendiaAutofarm.lua) e execute no executor.
 
-| Tecla | Ação |
-|---|---|
-| F6 | Liga / desliga o farm |
-| End | Descarrega o script (para tudo e remove a janela) |
-| RightControl | Esconde / mostra a janela |
-
-### Opção com loadstring (link)
-
-Se preferir uma linha só no executor, use:
+**Opção 2, loadstring (o repositório é público):**
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascendia-online-autofarm/main/src/AscendiaAutofarm.lua"))()
 ```
 
-Isso **só funciona se o repositório for público**. Em repositório privado o GitHub pede token e o `HttpGet` recebe 404. Colar o arquivo inteiro funciona sempre e não depende de internet nem do GitHub.
+## Como funciona: primeiro aprender, depois automatizar
 
-## O que o script faz
+Nenhum nome de remote ou de pasta do jogo foi confirmado sem o jogo aberto. Por isso o hub **aprende** tudo isso com você na primeira vez e salva em `AscendiaHub/config.json` (precisa de `writefile` no executor). Depois disso, cada função usa o que foi aprendido.
 
-- Acha mobs **em tempo de execução** (Models com `Humanoid` vivos que não são jogadores). Não depende de nomes inventados.
-- Anda até o alvo com **Pathfinding + MoveTo** (caminhada normal). Só usa tween se travar, e o tween é na velocidade de caminhada (`WalkSpeed × 1.1`), nunca teleporte. Alvos a mais de 200 studs são ignorados no tween.
-- Para a ~5 studs do alvo, em ângulo variado, e vira para ele suavemente.
-- Ataca com delays de distribuição normal (~4 golpes/s em média, entre 0,16 e 0,45 s).
-- Às vezes escolhe o segundo mob mais perto, faz micro pausas entre alvos e uma pausa maior (25 a 90 s) a cada 9 a 17 minutos.
-- Para de atacar com vida abaixo de 30% e espera regenerar até 85%.
-- Opcional: pausa quando outro jogador chega perto (`PlayerNearPause`).
-- Anti-AFK usando o evento `Idled` do próprio Roblox.
-- Desistir de um alvo depois de 35 s (mob preso, imune etc.).
+### Passo a passo da primeira vez
 
-## Configuração (topo do arquivo, tabela `CONFIG`)
+1. Abra a aba **Aprender** e ligue **Spy de remotes**.
+2. Clique em **Função: ...** até aparecer a função que você quer gravar (ex.: `Attack`).
+3. Clique em **Gravar próxima chamada (15s)** e faça a ação no jogo (ex.: bata em um mob uma vez).
+4. O hub liga o remote que o jogo disparou a essa função. Remotes que disparam sozinhos o tempo todo ficam marcados como `[ruído]` e são ignorados na gravação automática.
+5. Se a gravação pegar o remote errado, clique direto em uma linha da lista de chamadas recentes para ligar aquela chamada. Com o botão direito, os argumentos aparecem no console (F9).
+6. Repita para cada função que quiser usar. Depois desligue o spy.
 
-| Campo | Padrão | O que é |
+| Função | O que fazer no jogo enquanto grava | O que o hub troca na hora de repetir |
 |---|---|---|
-| `TargetNames` | vazio | Filtro de nomes de mob (busca parcial) |
-| `IgnoreNames` | Quest, Merchant, Shop, Board, Dummy | Nunca atacar |
-| `AttackMode` | `"Tool"` | `"Tool"` (tool:Activate), `"Click"` (clique simulado) ou `"Remote"` |
-| `WeaponName` | `nil` | Nome exato da arma, ou primeira Tool da mochila |
-| `Remote.Path` / `Remote.Args` | `nil` | Só para o modo Remote. **Desconhecido**, ver abaixo |
-| `SkillKeys` | vazio | Teclas de skill, ex. `{ "Q", "E" }`. **Desconhecidas** |
-| `AttackRange` / `StandOffset` | 9 / 5 | Distâncias em studs |
-| `PlayerNearPause` | 0 (desligado) | Distância para pausar perto de jogadores |
-| `LowHealthPercent` / `ResumeHealthPercent` | 30 / 85 | Fuga de vida baixa |
-| `Break` | 9 a 17 min, 25 a 90 s | Pausas longas |
+| `Attack` | Bater em um mob | O mob/posição do argumento vira o alvo atual |
+| `Skill1` a `Skill4` | Usar a skill em um mob | Idem |
+| `QuestAccept` / `QuestTurnIn` | Aceitar / entregar uma quest | Nada (repete igual) |
+| `FloorUp` | Subir de floor | Nada |
+| `RollRace` / `RollLineage` / `RollBlessing` | Clicar em rolar na tela Destiny | Nada |
+| `RedeemCode` | Resgatar qualquer código digitado na tela Destiny | O primeiro texto vira o código da lista |
+| `Collect` | Pegar um drop | O objeto do drop vira o drop atual |
+| `Craft` | Fazer um craft | Nada |
+| `Mount` | Montar | Nada |
 
-## O que foi confirmado e o que não foi
+### Descoberta (aba Aprender)
 
-**Confirmado por fontes públicas (wikis de fãs e sites de códigos, dez/2026):** Place ID, estúdio, andares (Floor 1 The Forest, Floor 2 The Tundra, Floor 3 Desert ainda não lançado), Quest Board, nomes de exibição de mobs e bosses (Slimes, Direwolves, Mossback Elder, Moonfang, Vespera the Gloomweaver, Lord of Cinder, bosses da Tundra).
+- **Achar pasta de inimigos:** lista as pastas do Workspace que têm 3 ou mais mobs. Clique na certa para o farm atacar só o que está nela.
+- **Analisar drops recentes:** mate um mob e clique em até 20 s. O hub lista objetos novos que apareceram perto de você. Clique no drop para aprender o nome e a pasta.
+- **Escanear tudo:** imprime no F9 os mobs, as Tools, o nível, os leaderstats, os remotes e os textos da GUI com spin, race, lineage, blessing ou code.
+- Na aba **Quest:** "Gravar NPC de quest mais próximo" e "Gravar posição do portal".
 
-**Não confirmado (o script não chuta esses valores):**
-- O nome do Model de cada mob no `workspace` pode ser diferente do nome de exibição. Use o **Escanear**.
-- Os RemoteEvents de combate: o modo `"Remote"` fica bloqueado até você preencher `CONFIG.Remote`.
-- As teclas de skill.
-- Se a arma do jogo é uma `Tool` do Roblox. Se o modo `"Tool"` avisar que não achou Tool, troque para `"Click"`.
-- Automação de quest e coleta de baús/drops **não foi implementada**, porque a estrutura do Quest Board e dos drops não pôde ser verificada sem o jogo aberto.
+## Funções
 
-### Como achar o remote de ataque (opcional)
+| Aba | Função | Depende de |
+|---|---|---|
+| Farm | Auto-farm do mob vivo mais próximo | Funciona sem aprender nada (modo Tool ou Click). Fica melhor com `Attack` gravado e a pasta de inimigos |
+| Farm | Auto-skill | Teclas que você informa e/ou `Skill1..4` gravados. Cooldown médio ajustável |
+| Quest | Auto-quest | `QuestAccept`/`QuestTurnIn` gravados, ou NPC gravado com ProximityPrompt. Entrega por número de abates ou por tempo |
+| Quest | Troca de floor | `FloorUp` gravado ou portal gravado. Automático opcional por nível mínimo |
+| Destino | Auto-roll de Race, Lineage, Blessing | `Roll...` gravado e uma lista de alvos. Para quando o alvo aparece, quando a GUI mostra 0 spins ou no limite de spins |
+| Destino | Resgate de códigos | `RedeemCode` gravado. Lembra os códigos já enviados |
+| Loot | Auto-coleta | Drop aprendido. Usa ProximityPrompt, ClickDetector, `Collect` gravado ou caminha até encostar |
+| Loot | Crafting repetido | `Craft` gravado |
+| ESP/Mover | ESP de mobs, bosses e loot | Highlight nos 25 mais próximos e texto com nome, vida e distância |
+| ESP/Mover | Velocidade | Multiplicador de WalkSpeed (1 a 2) e um teste que mede se o jogo reverte |
+| ESP/Mover | Montaria automática | `Mount` gravado |
 
-1. Rode um Remote Spy (ex.: SimpleSpy) no executor.
-2. Ataque um mob manualmente uma vez.
-3. Veja qual `RemoteEvent` disparou e com quais argumentos.
-4. Preencha, por exemplo:
-   ```lua
-   Remote = { Path = "ReplicatedStorage.Caminho.Do.Remote", Args = { ... } },
-   ```
-   e troque `AttackMode = "Remote"`.
-   Os modos `"Tool"` e `"Click"` costumam ser mais seguros, porque passam pelo mesmo caminho que o clique normal do jogo.
+Teclas: **F6** liga/desliga o farm, **End** descarrega o hub, **RightControl** esconde a janela.
+
+## Medidas de baixo risco
+
+- Movimento por Pathfinding + `MoveTo` (caminhada normal). Tween só se travar, na velocidade de caminhada × 1,1 e até 200 studs. Nada de teleporte.
+- Golpes com intervalo de distribuição normal (padrão: média 0,26 s, entre 0,16 e 0,45 s).
+- Às vezes escolhe o segundo mob mais perto. Para em ângulos variados.
+- Micro pausas entre alvos e pausa longa de 25 a 90 s a cada 9 a 17 min.
+- No máximo 5 remotes por segundo no total (ajustável), e intervalo mínimo por função.
+- Um remote nunca é disparado com argumento faltando: se o alvo, o drop ou o código não existir, a chamada é cancelada.
+- O spy só é instalado quando você liga o modo aprendizado. Ao descarregar, o hook é restaurado (e fica inerte se a restauração falhar).
+- Anti-AFK pelo evento `Idled` do próprio Roblox.
+- Pausa opcional quando outro jogador chega perto.
+- Para de lutar com vida abaixo de 30% e espera voltar a 85%.
+
+## O que está confirmado e o que não está
+
+**Confirmado por fontes públicas** (wikis de fãs e sites de códigos, dezembro de 2026):
+- Place ID `99739404483021` e estúdio Joycade Studios.
+- Floor 1 The Forest e Floor 2 The Tundra. Floor 3 Desert ainda não lançado.
+- Quest Board. Códigos resgatados na tela Destiny, sensíveis a maiúsculas.
+- Raças Cyborg, Viltrumite, Demon, Angel e Dwarf. Linhagens Gojo, Ōtsutsuki e Hanma. Bênçãos Sin of Wrath, Godspeed e Sunshine.
+- Nomes de exibição de bosses (Vespera, Lord of Cinder, Moonfang, Glacius, Skaldris, Crimson Knight, Tusk, Sin of Pride e outros). Vespera tem 14.000 HP.
+- Lista de códigos ativos usada no hub: a do destructoid.com em dezembro de 2026. Códigos podem expirar sem aviso.
+
+**Não confirmado (aprendido ou detectado em runtime):**
+- Todos os remotes (ataque, skill, quest, floor, roll, código, coleta, craft, montaria).
+- As pastas do Workspace e os nomes reais dos Models de mobs e drops.
+- O layout da GUI Destiny e o formato do contador de spins. A leitura de spins é heurística.
+- Teclas e cooldowns de skill. Tabela de quests. Requisito real de nível de cada floor.
+- Se o jogo usa `Tool` para as armas.
+- Se o servidor valida distância, cooldown ou dano, e se reverte WalkSpeed. Use o botão de teste de velocidade para medir.
+
+**Limitações conhecidas:**
+- A troca de argumentos no aprendizado olha só os argumentos de primeiro nível. Se o jogo mandar o mob dentro de uma tabela, o binding repete o mob gravado (que já morreu) e a chamada é cancelada. Nesse caso, use o modo Tool ou Click.
+- O auto-roll compara textos que mudaram na GUI depois do spin. Se a tela mostrar o nome do alvo por outro motivo (ex.: tabela de chances que se atualiza), pode parar antes. O limite padrão é 10 spins por rodada, porque spins custam recurso.
+- Diálogos de NPC com várias opções não são automatizados.
+- O hook de `__namecall` precisa de `hookmetamethod`, `getnamecallmethod` e, de preferência, `checkcaller` e `newcclosure` no executor.
 
 ## Status
 
-- Sintaxe verificada com `luau-compile` e `luau-analyze` (Luau oficial). Sem erros.
-- A distribuição de delays foi testada isolada (100 mil amostras, média 0,262 s, sempre dentro de 0,16 a 0,45 s).
-- **Não testado dentro do jogo.** Comportamento real (alcance de ataque, tipo de arma, nomes dos mobs) precisa ser conferido na primeira execução.
+- Sintaxe verificada com `luau-compile` e `luau-analyze` oficiais do Luau: sem erros nem avisos (além das globais do executor).
+- Testes isolados das funções puras passaram: codec de argumentos (ida e volta, recusa de tipos não suportados, marcadores sem contexto), mescla de config, listas e busca de nomes, e distribuição dos delays (100 mil amostras dentro dos limites).
+- **Não testado dentro do jogo.**
