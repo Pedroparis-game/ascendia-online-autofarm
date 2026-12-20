@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v8 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v9 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 8,
+    Version = 9,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -43,7 +43,8 @@ local DEFAULT_CONFIG = {
         AdaptiveHeight = true, -- sem dano desce, levando dano sobe; lembra a melhor altura de cada tipo de mob
         FlyHeightMin = 3, FlyHeightMax = 14,
         LookDown = false,  -- inclina o corpo para o mob (na v5 deitava o personagem e o golpe errava: desligado)
-        Position = "Auto",   -- "Auto" (em cima so com o gancho do golpe ativo; senao de lado) | "Above" | "Side"
+        Position = "Auto",   -- "Auto" (em cima -> embaixo -> de lado, ate tirar vida) | "Above" | "Below" | "Side"
+        BelowDepth = 6.5,    -- st abaixo do mob no modo "Below" (o script publico farma assim, embaixo do chao)
         SideFallback = true, -- sem dano mesmo na altura minima: bate de lado, no chao (como a v4)
         SideDistance = 4,
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
@@ -84,6 +85,9 @@ local DEFAULT_CONFIG = {
         StuckRetry = 120,     -- s ate tentar de novo uma quest completa que nao soltou bau
         DoneGrace = 2,        -- s que uma quest completa pode sumir sozinha antes de ir entregar
         FocusAfter = 90,      -- s sem progresso numa quest aberta -> vai atras do mob dela (0 = desliga)
+        MinRank = "B",        -- so pega quests deste rank para cima (ordem S > A > B > C > D > E > F)
+        RankFirst = true,     -- ordena pelo rank antes do criterio "Melhor quest"
+        AllowLowerRanks = false, -- sem quest do rank minimo disponivel, aceita as de rank menor
     },
     Floor = {
         AutoEnabled = false,
@@ -130,9 +134,15 @@ local DEFAULT_CONFIG = {
         Enabled = true,   -- usa os sistemas do proprio jogo (ataque e quests) quando encontrados
         ReachHook = true, -- golpe acerta o alvo dentro de Reach studs (de cima), em vez da caixa na frente
         Reach = 12,
+        UseInterval = 0.1, -- s entre chamadas de Use (o proprio jogo segura o cooldown; o script publico usa 0,05)
     },
     Keys = { Toggle = "F6", Minimize = "RightControl", Panic = "Delete", Unload = "End" },
-    UI = { Scale = 1, Accent = "Roxo", StartMinimized = false, Notifications = true },
+    UI = { Scale = 0.9, Accent = "Roxo", StartMinimized = false, Notifications = true, Hud = true,
+        Collapsed = { -- cartoes que comecam recolhidos (toque no titulo para abrir)
+            ["Floor"] = true, ["Coleta de drops"] = true, ["Skills"] = true, ["Arma"] = true, ["Codigos"] = true,
+            ["Crafting"] = true, ["Chamadas recentes"] = true, ["Descoberta"] = true, ["Atalhos"] = true,
+            ["Comportamento humano"] = true, ["Gravacoes e hub"] = true,
+        } },
     Profile = "default",
     Bindings = {},
 }
@@ -196,6 +206,7 @@ local State = {
     chestsOpened = 0,
     loopBeat = 0,     -- ultimo "batimento" do farmLoop (anti-travamento)
     loopRestarts = 0,
+    cardAppliers = {},
     farming = false,
     status = "Parado",
     kills = 0,
@@ -389,12 +400,35 @@ function QuestMachine.parseOffer(text, mobNames)
         kills = tonumber(n)
     end
     if kills and (kills <= 0 or kills > 10000) then kills = nil end
-    if not kills and not xp then return nil end
-    return { xp = xp, kills = kills, mob = mob, text = text }
+    -- rank na tela: "Rank S", "Rank: A", "[B]", "S-Rank", "S Rank" (formato real nao medido)
+    local tier = string.match(lower, "rank%s*[:%-]?%s*([sabcdef])%f[^%w]") or string.match(text, "%[([SABCDEF])%]")
+        or string.match(lower, "%f[%w]([sabcdef])%s*%-?%s*rank")
+    tier = tier and string.upper(tier) or nil
+    if not kills and not xp and not tier then return nil end
+    return { xp = xp, kills = kills, mob = mob, text = text, tier = tier }
 end
 
 -- Ordena ofertas pela melhor primeiro. dist(mob) -> distancia conhecida ou nil. Pura.
-function QuestMachine.rankOffers(offers, criterion, dist)
+-- Rank das quests (Tier na definicao do jogo; F/C/B/A/S vistos no script publico). Pura.
+local RANK_VALUE = { S = 7, A = 6, B = 5, C = 4, D = 3, E = 2, F = 1 }
+QuestMachine.RANKS = { "S", "A", "B", "C", "D", "E", "F" }
+function QuestMachine.rankValue(tier)
+    return RANK_VALUE[string.upper(tostring(tier or ""))] or 0
+end
+-- Separa as ofertas do rank minimo para cima. Sem nenhuma e com allowLower: devolve todas (fallback = true).
+-- Oferta sem rank conhecido (tela sem a letra) passa, porque nao da para filtrar.
+function QuestMachine.filterRanks(offers, minRank, allowLower)
+    local min = QuestMachine.rankValue(minRank)
+    local ok = {}
+    for _, o in ipairs(offers) do
+        local v = QuestMachine.rankValue(o.tier)
+        if v == 0 or v >= min then table.insert(ok, o) end
+    end
+    if #ok == 0 and allowLower then return table.clone(offers), true end
+    return ok, false
+end
+
+function QuestMachine.rankOffers(offers, criterion, dist, rankFirst)
     local function score(o)
         local xp, k = o.xp or 0, o.kills or 10
         if criterion == "MostXp" then return xp end
@@ -407,6 +441,10 @@ function QuestMachine.rankOffers(offers, criterion, dist)
     end
     local list = table.clone(offers)
     table.sort(list, function(a, b)
+        if rankFirst then
+            local ra, rb = QuestMachine.rankValue(a.tier), QuestMachine.rankValue(b.tier)
+            if ra ~= rb then return ra > rb end
+        end
         local sa, sb = score(a), score(b)
         if sa ~= sb then return sa > sb end
         return (a.xp or 0) / math.max(a.kills or 10, 1) > (b.xp or 0) / math.max(b.kills or 10, 1)
@@ -542,6 +580,11 @@ local function loadProfile(name)
         data.Version = 7
     end
     if data.Version == 7 then data.Version = 8 end -- v7 -> v8: so campos novos (baus, tempos limite)
+    if data.Version == 8 then
+        -- v8 -> v9: metodos marcados como quebrados e a escala antiga nao valem mais (hub compacto)
+        if type(data.UI) == "table" then data.UI.Scale = nil end
+        data.Version = 9
+    end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -838,6 +881,9 @@ local function asMob(hum, applyTargetFilter)
     -- invocacoes de jogadores e NPCs pacificos (atributos vistos no mesmo script publico)
     if model:GetAttribute("Friendly") or model:GetAttribute("NonCombat") or model:GetAttribute("Summoned")
         or model:GetAttribute("Owner") ~= nil or model:GetAttribute("OwnerUserId") ~= nil then return nil end
+    -- invulneravel (acabou de nascer): golpes nao tiram vida e o hub achava que o ataque estava quebrado
+    local iframes = tonumber(model:GetAttribute("IFramesUntil"))
+    if iframes and iframes > workspace:GetServerTimeNow() then return nil end
     local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
         or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
     if not root or not root:IsA("BasePart") then return nil end
@@ -1181,6 +1227,7 @@ local Fly = {
     arrived = false,
     hover = nil,      -- BodyVelocity que anula a gravidade
     side = false,     -- true = bate de lado, no nivel do mob (fallback da v4)
+    below = false,    -- true = fica BelowDepth st embaixo do mob (como o script publico)
     savedCollide = {},
     height = nil,     -- altura atual sobre o mob (adaptativa); nil = CONFIG.Farm.FlyHeight
     lastSet = nil,    -- ultima posicao que escrevemos (detecta o servidor puxando de volta)
@@ -1248,6 +1295,8 @@ local function flyStep(dt)
         end
         if Fly.side then -- modo de lado (v4): no nivel do mob, a SideDistance dele
             goal = r.Position + Fly.offsetDir * CONFIG.Farm.SideDistance
+        elseif Fly.below then -- embaixo do mob, fora do alcance do golpe dele
+            goal = r.Position - Vector3.new(0, CONFIG.Farm.BelowDepth, 0)
         else
             local h = Fly.height or CONFIG.Farm.FlyHeight
             goal = r.Position + Fly.offsetDir * CONFIG.Farm.FlyDistance + Vector3.new(0, h, 0)
@@ -1282,7 +1331,7 @@ local function flyStep(dt)
     local stepLen = Fly.speed * math.min(dt, 0.1)
     local newPos = (dist <= stepLen) and goal or (pos + delta.Unit * stepLen)
     local face
-    local above = lookAt and (newPos.Y - lookAt.Y) > 2
+    local above = lookAt and (newPos.Y - lookAt.Y) > 2 and not Fly.below
     if above and CONFIG.Farm.LookDown and dist <= stepLen + 0.5 then
         -- olha para o mob de cima; mira um pouco alem dele para nunca ficar exatamente na vertical
         face = lookAt - Fly.offsetDir * 1.5
@@ -1357,7 +1406,11 @@ local function goNear(pos, within, alive)
     if CONFIG.Farm.MoveMode == "Fly" then
         local flat = Vector3.new(root.Position.X - pos.X, 0, root.Position.Z - pos.Z)
         local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
-        local ok = flyTo(pos + dir * math.max(within - 1.5, 0.5) + Vector3.new(0, 1.5, 0), within, alive)
+        -- o raio 'within' vale para o DESTINO (quadro, bau), nao para o ponto de parada ao lado dele: antes o voo
+        -- parava a ate within st do ponto de parada, ou seja, ate 2x mais longe do destino ("Too far" no bau/quadro)
+        local ok = flyTo(pos + dir * math.max(within - 1.5, 0.5) + Vector3.new(0, 1.5, 0), 1.5, alive)
+        local _, _, r2 = getCharacter()
+        ok = ok and r2 ~= nil and (r2.Position - pos).Magnitude <= within + 0.5
         if not State.farming then flyStop() end -- uso manual: solta o personagem ao chegar
         return ok
     end
@@ -1380,7 +1433,7 @@ end
 local function attackRange()
     local f = CONFIG.Farm
     if f.MoveMode ~= "Fly" or Fly.side then return f.AttackRange end
-    local h = Fly.height or f.FlyHeight
+    local h = Fly.below and f.BelowDepth or (Fly.height or f.FlyHeight)
     return math.max(f.AttackRange, math.sqrt(h * h + f.FlyDistance * f.FlyDistance) + 2)
 end
 
@@ -1681,6 +1734,15 @@ function Native.init()
         local okC, creq = pcall(function() return net:RegisterRequestEvent("QuestChest", { timeout = 10 }) end)
         if okC and type(creq) == "table" and type(creq.Request) == "function" then Native.ChestReq = creq end
     end
+    -- classe dos pedidos de rede (Packages.NetRay.Client.RequestClient): so para CONTAR golpes e acertos enviados
+    local pk = mods:FindFirstChild("Packages")
+    local netMod = pk and pk:FindFirstChild("NetRay")
+    local client = netMod and netMod:FindFirstChild("Client")
+    local rc = client and client:FindFirstChild("RequestClient")
+    if rc and rc:IsA("ModuleScript") then
+        local okR, cls = pcall(require, rc)
+        if okR and type(cls) == "table" and type(cls.Request) == "function" then Native.RequestClass = cls end
+    end
     Native.questsOk = Native.QuestReq ~= nil and type(q.Definitions) == "table" and type(q.Offers) == "function"
         and type(q.Window) == "function" and type(q.Boards) == "table"
     Native.status = ("ataque do jogo: %s | quests do jogo: %s | bau: %s"):format(Native.ok and "ok" or "nao achado",
@@ -1704,6 +1766,8 @@ function Native.installHook()
         q.size = Vector3.new(r * 2, r * 2, r * 2)
         q.offset = CFrame.new()
         local targets = original(character, q, ...)
+        Native.count("queries")
+        if type(targets) == "table" and #targets > 0 then Native.count("found") end
         if type(targets) == "table" and State.target then
             for _, m in ipairs(targets) do
                 if m == State.target then return { m } end
@@ -1715,10 +1779,67 @@ function Native.installHook()
     Native.hooked = { obj = H, original = original, wrapper = wrapper }
 end
 
+-- Contadores do diagnostico do ataque (total e ultimos 10 s).
+Native.counts, Native.recent = {}, {}
+function Native.count(key)
+    Native.counts[key] = (Native.counts[key] or 0) + 1
+    local list = Native.recent[key] or {}
+    Native.recent[key] = list
+    table.insert(list, os.clock())
+    if #list > 200 then table.remove(list, 1) end
+end
+function Native.last(key, window)
+    local n, list = 0, Native.recent[key] or {}
+    for i = #list, 1, -1 do
+        if os.clock() - list[i] > (window or 10) then break end
+        n += 1
+    end
+    return n
+end
+-- Explica em uma frase, a partir dos contadores dos ultimos 10 s, onde o golpe esta parando. Pura nos numeros.
+function QuestMachine.attackVerdict(c)
+    if c.calls == 0 then return "sem golpes nos ultimos 10 s (nenhum mob em alcance ou farm parado)" end
+    if c.watching and c.sent == 0 then
+        return "o jogo nao enviou o golpe (arma guardada, menu do jogo aberto, atordoado ou chamada fora do jogo)"
+    end
+    if c.hookOn and c.queries == 0 and c.sent > 0 then return "golpe enviado, mas o jogo nao procurou alvo" end
+    if c.hookOn and c.queries > 0 and c.found == 0 then return "a caixa do golpe nao achou o mob: posicao/alcance" end
+    if c.dmg > 0 then return "batendo: o mob perde vida" end
+    if c.watching and c.hits > 0 then return "acerto enviado, mas a vida nao caiu: o servidor recusou (distancia?)" end
+    return "golpes saindo, mas a vida do mob nao caiu"
+end
+function Native.verdictInput()
+    return { calls = Native.last("calls"), sent = Native.last("sent"), queries = Native.last("queries"),
+        found = Native.last("found"), hits = Native.last("hitsent"), dmg = Native.last("dmg"),
+        watching = Native.reqHooked ~= nil, hookOn = Native.hooked ~= nil }
+end
+
+-- Observa (sem mudar nada) os pedidos WeaponRequest do jogo: conta "Use" e "HitConfirm" enviados.
+function Native.installRequestWatch()
+    local cls = Native.RequestClass
+    if Native.reqHooked or not cls then return end
+    local original = cls.Request
+    local function wrapper(obj, data, ...)
+        if type(data) == "table" then
+            local okN, name = pcall(function() return obj.Name end)
+            if okN and name == "WeaponRequest" then
+                if data.Request == "Use" then Native.count("sent")
+                elseif data.Request == "HitConfirm" then Native.count("hitsent") end
+            end
+        end
+        return original(obj, data, ...)
+    end
+    cls.Request = wrapper
+    Native.reqHooked = { obj = cls, original = original, wrapper = wrapper }
+end
+
 function Native.removeHook()
     local h = Native.hooked
     if h and h.obj.Spawn == h.wrapper then h.obj.Spawn = h.original end
     Native.hooked = nil
+    local r = Native.reqHooked
+    if r and r.obj.Request == r.wrapper then r.obj.Request = r.original end
+    Native.reqHooked = nil
 end
 
 function Native.usable()
@@ -1741,10 +1862,13 @@ function Native.attack(char)
             if Native.Stand and type(Native.Stand.IsOut) == "function" then
                 pcall(function() out = Native.Stand.IsOut() == true end)
             end
+            pcall(function() if setthreadidentity then setthreadidentity(2) end end)
             pcall(Native.Weapon.Equip, out)
         end
         return "equip"
     end
+    -- alguns executores perdem a identidade da thread depois de um task.wait (o script publico refaz a cada passo)
+    pcall(function() if setthreadidentity then setthreadidentity(2) end end)
     local ok, err = pcall(Native.Weapon.Use)
     if not ok then
         Native.lastError = tostring(err)
@@ -1806,7 +1930,7 @@ local function defXp(def)
     return scan(def)
 end
 
-local TIER_RANK = { F = 1, E = 1, D = 2, C = 2, B = 3, A = 4, S = 5 }
+local TIER_RANK = { F = 1, E = 2, D = 3, C = 4, B = 5, A = 6, S = 7 }
 
 local function boardPoint(model)
     if not model then return nil end
@@ -1826,7 +1950,7 @@ function Native.offers()
         local ok, m = pcall(Q.BoardModels)
         if ok and type(m) == "table" then models = m end
     end
-    local out = {}
+    local out, locked = {}, {}
     for boardId, board in pairs(Q.Boards) do
         if type(board) == "table" and (board.Floor or 1) == (Q.Floor or 1) then
             local point = boardPoint(models[boardId])
@@ -1836,20 +1960,53 @@ function Native.offers()
                     local def = Q.Definitions[id]
                     local obj = def and type(def.Objective) == "table" and def.Objective
                     local prev = taken and taken:FindFirstChild(id)
-                    if obj and def.Enabled ~= false and not def.Miniboss and obj.Kind == "Defeat"
+                    local usable = obj and def.Enabled ~= false and not def.Miniboss and obj.Kind == "Defeat"
                         and not nameMatches(tostring(obj.Mob), BOSS_NAMES)
-                        and (not level or (def.LevelRequirement or 0) <= level.Value)
                         and not active:FindFirstChild(id) and not (prev and prev.Value == window)
-                        and (Native.backoff[id] or 0) <= os.clock() then
+                    if usable and level and (def.LevelRequirement or 0) > level.Value then
+                        -- quest boa que o nivel ainda nao deixa pegar: aparece no diagnostico
+                        table.insert(locked, { text = tostring(def.Name or id), tier = def.Tier,
+                            level = def.LevelRequirement })
+                    elseif usable and (Native.backoff[id] or 0) <= os.clock() then
                         table.insert(out, { id = id, board = boardId, point = point, mob = obj.Mob,
                             kills = tonumber(obj.Count), xp = defXp(def), text = tostring(def.Name or id),
+                            tier = def.Tier, level = def.LevelRequirement,
                             rank = (TIER_RANK[def.Tier] or 0) * 1000 + (def.LevelRequirement or 0) })
                     end
                 end
             end
         end
     end
+    Native.locked = locked
     return out
+end
+
+-- Ofertas que passam no filtro de rank (Quest.MinRank; ranks menores so com AllowLowerRanks).
+function Native.goodOffers()
+    local all = Native.offers()
+    local q = CONFIG.Quest
+    local list, fallback = QuestMachine.filterRanks(all, q.MinRank, q.AllowLowerRanks)
+    State.rankFallback = fallback
+    State.rankSkipped = #all - (fallback and 0 or #list)
+    return list
+end
+
+-- Resumo para a tela: por que nao ha quest boa (rank baixo no quadro ou nivel baixo para as boas).
+function Native.rankReason()
+    local q = CONFIG.Quest
+    local min = QuestMachine.rankValue(q.MinRank)
+    local parts = {}
+    local best
+    for _, o in ipairs(Native.locked or {}) do
+        if QuestMachine.rankValue(o.tier) >= min and (not best or (o.level or 0) < (best.level or 0)) then best = o end
+    end
+    if best then
+        local lv = select(3, Native.questFolders())
+        table.insert(parts, ("rank %s pede nivel %s (voce: %s)"):format(tostring(best.tier), tostring(best.level),
+            lv and tostring(lv.Value) or "?"))
+    end
+    if (State.rankSkipped or 0) > 0 then table.insert(parts, ("%d abaixo do rank %s ignoradas"):format(State.rankSkipped, q.MinRank)) end
+    return #parts > 0 and table.concat(parts, "; ") or nil
 end
 
 -- Pedido ao servidor pelo canal do proprio jogo; espera a resposta (Promise) ate 'timeout'.
@@ -1935,6 +2092,12 @@ end
 
 local function chooseAttackMethod(char)
     local mode = CONFIG.Farm.AttackMode
+    -- metodo marcado como sem dano volta a ser testado depois de 60 s (antes ficava fora ate recarregar)
+    State.attackFailedAt = State.attackFailedAt or {}
+    for m in pairs(State.attackFailed) do
+        State.attackFailedAt[m] = State.attackFailedAt[m] or os.clock()
+        if os.clock() - State.attackFailedAt[m] > 60 then State.attackFailed[m], State.attackFailedAt[m] = nil, nil end
+    end
     if (mode == "Auto" or mode == "Native") and Native.usable() and not State.attackFailed.Native then return "Native" end
     if Remotes.has("Attack") and not State.attackFailed.Remote then return "Remote" end
     if mode ~= "Auto" and mode ~= "Native" then return mode end
@@ -1947,6 +2110,7 @@ end
 
 local function attackOnce(char, model)
     local method = chooseAttackMethod(char)
+    Native.count("calls") -- qualquer metodo: o clique tambem passa pelo Use do jogo
     State.attackUsed = method
     if method == "Native" then
         local r = Native.attack(char)
@@ -2281,12 +2445,18 @@ local function acceptBestOffer(before, used)
         o.button = b
         table.insert(offers, o)
     end
-    local best = QuestMachine.rankOffers(offers, CONFIG.Quest.Choose, mobDistance)[1]
+    local q = CONFIG.Quest
+    offers = QuestMachine.filterRanks(offers, q.MinRank, q.AllowLowerRanks)
+    if #offers == 0 then
+        State.rankStatus = ("Quadro so tem quests abaixo do rank %s"):format(q.MinRank)
+        return nil
+    end
+    local best = QuestMachine.rankOffers(offers, q.Choose, mobDistance, q.RankFirst)[1]
     used[best.button] = true
     task.wait(rng:NextNumber(0.35, 0.8))
     activateButton(best.button)
-    State.lastOffer = ("%s%s%s"):format(best.mob or "?", best.kills and (" x" .. best.kills) or "",
-        best.xp and (" " .. best.xp .. " XP") or "")
+    State.lastOffer = ("%s%s%s%s"):format(best.tier and ("[" .. best.tier .. "] ") or "", best.mob or "?",
+        best.kills and (" x" .. best.kills) or "", best.xp and (" " .. best.xp .. " XP") or "")
     return "Accept (" .. State.lastOffer .. ")"
 end
 
@@ -2302,14 +2472,18 @@ local function nativeTakeQuests(alive)
     local _, occupied = Native.activeQuests()
     local maxActive = questMaxActive()
     if occupied >= maxActive then State.boardFull, State.boardFullAt = true, os.clock(); return true end
-    local offers = Native.offers()
+    local offers = Native.goodOffers()
     if #offers == 0 then
         State.boardFull, State.boardFullAt = true, os.clock()
         local secs = Native.boardRefreshIn() or -1
-        State.status = "Quadro sem quest de matar nova agora" .. (secs >= 0 and (" (renova em %ds)"):format(math.ceil(secs)) or "")
+        local why = Native.rankReason()
+        State.status = ("Sem quest rank %s+ agora"):format(CONFIG.Quest.MinRank) .. (why and (": " .. why) or "")
+            .. (secs >= 0 and (" (renova em %ds)"):format(math.ceil(secs)) or "")
+        State.rankStatus = State.status
         return true
     end
-    local ranked = QuestMachine.rankOffers(offers, CONFIG.Quest.Choose, mobDistance)
+    State.rankStatus = nil
+    local ranked = QuestMachine.rankOffers(offers, CONFIG.Quest.Choose, mobDistance, CONFIG.Quest.RankFirst)
     local best = ranked[1]
     State.status = ("Indo ao quadro (%s)"):format(best.text)
     local reach = tonumber(Native.Quests.BoardReach) or 12
@@ -2325,9 +2499,9 @@ local function nativeTakeQuests(alive)
                 occupied += 1
                 State.nativeLast = State.nativeLast or {}
                 State.nativeLast[o.id] = { id = o.id, cur = 0, max = o.kills or 1 } -- conta mesmo se completar antes da proxima leitura
-                table.insert(names, o.text)
-                State.lastOffer = ("%s (%s x%s%s)"):format(o.text, tostring(o.mob), tostring(o.kills or "?"),
-                    o.xp and (", " .. o.xp .. " XP") or "")
+                table.insert(names, ("[%s] %s"):format(tostring(o.tier or "?"), o.text))
+                State.lastOffer = ("[%s] %s (%s x%s%s)"):format(tostring(o.tier or "?"), o.text, tostring(o.mob),
+                    tostring(o.kills or "?"), o.xp and (", " .. o.xp .. " XP") or "")
             else
                 Native.backoff[o.id] = os.clock() + 15
                 State.lastQuestError = type(r) == "table" and tostring(r.message) or "sem resposta"
@@ -2337,7 +2511,7 @@ local function nativeTakeQuests(alive)
     if took > 0 then notify("Quests pegas: " .. table.concat(names, ", ")) end
     if took == 0 and State.lastQuestError then notify("Quadro recusou: " .. State.lastQuestError) end
     -- sem mais ofertas em nenhum quadro: nao volta ate a proxima entrega (ou 5 min)
-    if occupied < maxActive and #Native.offers() == 0 then State.boardFull, State.boardFullAt = true, os.clock() end
+    if occupied < maxActive and #Native.goodOffers() == 0 then State.boardFull, State.boardFullAt = true, os.clock() end
     State.questAccepted = State.questAccepted or took > 0
     State.nextQuestCheck = 0
     return took > 0
@@ -2396,7 +2570,7 @@ function Flow.openChest(c, alive)
         State.lastChestError = nil
         notify("Bau da quest aberto")
     else
-        Native.chestBackoff[c.model] = os.clock() + 5
+        Native.chestBackoff[c.model] = os.clock() + 20 -- recusado: nao fica preso tentando o mesmo bau
         warnOnce("chestfail", "Bau da quest nao abriu: " .. tostring(State.lastChestError or "sem canal nem prompt"))
     end
     State.nextQuestCheck = 0
@@ -2641,9 +2815,12 @@ end
 local function wantSide()
     local p = CONFIG.Farm.Position
     if p == "Side" then return true end
-    if p == "Above" then return false end
+    if p == "Above" or p == "Below" then return false end
     return not (Native.usable() and Native.hooked ~= nil and CONFIG.Native.ReachHook
         and not State.attackFailed.Native)
+end
+local function wantBelow()
+    return CONFIG.Farm.Position == "Below"
 end
 
 local function fightTarget(model, mobHum, mobRoot, maxDist)
@@ -2664,13 +2841,16 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
     Fly.height = heightFor(base)
     -- lado lembrado por 2 min; depois tenta de cima de novo (a altura boa pode ter mudado)
     Fly.side = wantSide() or (f.SideFallback and State.sideFor[base] ~= nil and os.clock() - State.sideFor[base] < 120)
+    -- posicao que funcionou para este tipo de mob (lembrada por 2 min)
+    local remembered = State.belowFor and State.belowFor[base]
+    Fly.below = not Fly.side and (wantBelow() or (remembered ~= nil and os.clock() - remembered < 120))
     State.target = model
     while farmAlive() do
         local char, hum, root = getCharacter()
         if not char then return end
         local hpNow = mobHealth(model, mobHum)
         local lost = lastHealth - hpNow
-        if lost > 0.01 then damaged, hitSinceMethod = true, true; lastLowerAdapt = os.clock() end
+        if lost > 0.01 then damaged, hitSinceMethod = true, true; lastLowerAdapt = os.clock(); Native.count("dmg") end
         lastHealth = hpNow
         if lost > 0.01 and currentMethod then
             local st = State.atkStats[currentMethod]
@@ -2679,7 +2859,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
         end
         -- levamos dano parado em cima do mob: sobe (no maximo a cada 1,5 s)
         local inFlyAttack = f.MoveMode == "Fly" and (mobRoot.Position - root.Position).Magnitude <= attackRange()
-        if hum.Health < myLast - 0.01 and inFlyAttack and not Fly.side and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
+        if hum.Health < myLast - 0.01 and inFlyAttack and not Fly.side and not Fly.below and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
             lastHurtAdapt = os.clock()
             hurtHere = true
             Fly.height = QuestMachine.adaptHeight(Fly.height, "hurt", f.FlyHeightMin, f.FlyHeightMax)
@@ -2713,22 +2893,35 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             if hitSinceMethod then
                 methodStart = os.clock() -- funcionou: reinicia a janela
                 hitSinceMethod = false
-            elseif f.MoveMode == "Fly" and f.AdaptiveHeight and not Fly.side and Fly.height > f.FlyHeightMin and not hurtHere
-                and os.clock() - lastLowerAdapt > 3 then
+            elseif f.MoveMode == "Fly" and f.AdaptiveHeight and not Fly.side and not Fly.below
+                and Fly.height > f.FlyHeightMin and not hurtHere and os.clock() - lastLowerAdapt > 3 then
                 -- sem dano: primeiro tenta mais baixo (golpe pode nao alcancar de cima) antes de culpar o metodo
                 lastLowerAdapt = os.clock()
                 methodStart = os.clock()
                 Fly.height = QuestMachine.adaptHeight(Fly.height, "nodamage", f.FlyHeightMin, f.FlyHeightMax)
                 State.status = ("Sem dano; descendo para %.1f st"):format(Fly.height)
+            elseif f.MoveMode == "Fly" and f.Position == "Auto" and not Fly.side and not Fly.below
+                and os.clock() - methodStart > 3 then
+                -- de cima nao tirou vida: tenta por baixo, como o script publico do jogo
+                Fly.below = true
+                State.belowFor = State.belowFor or {}
+                State.belowFor[base] = os.clock()
+                methodStart = os.clock()
+                notify(("De cima nao acertou %s; tentando por baixo."):format(base))
             elseif f.MoveMode == "Fly" and f.SideFallback and not Fly.side and os.clock() - methodStart > 3 then
+                Fly.below = false
+                if State.belowFor then State.belowFor[base] = nil end
                 -- nem na altura minima acertou: tenta de lado, no chao (como a v4), antes de culpar o metodo
                 Fly.side = true
                 State.sideFor[base] = os.clock()
                 methodStart = os.clock()
                 notify(("De cima nao acertou %s; batendo de lado (como na v4)."):format(base))
             elseif os.clock() - methodStart > f.NoDamageTimeout then
-                -- Batendo ha NoDamageTimeout s sem tirar vida (ja na altura minima e de lado): este metodo nao funciona.
+                -- Batendo ha NoDamageTimeout s sem tirar vida em todas as posicoes. O metodo fica de fora por 60 s
+                -- (antes ficava para sempre: na v7/v8 o ataque do jogo podia cair numa luta ruim e nunca mais voltar).
                 State.attackFailed[method] = true
+                State.attackFailedAt = State.attackFailedAt or {}
+                State.attackFailedAt[method] = os.clock()
                 if method == "Remote" and State.autoLearned then
                     CONFIG.Bindings.Attack = nil
                     State.autoLearned = false
@@ -2738,10 +2931,12 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 currentMethod = nil
                 Fly.height = heightFor(base)
                 Fly.side = wantSide() -- metodo novo: volta a posicao padrao
+                Fly.below = wantBelow()
                 State.sideFor[base] = nil
             end
             useSkills(model)
-            if not waitWhile(attackInterval(), farmAlive) then return end
+            local iv = method == "Native" and math.max(CONFIG.Native.UseInterval, 0.05) or attackInterval()
+            if not waitWhile(iv, farmAlive) then return end
         end
     end
 end
@@ -2904,7 +3099,7 @@ local function refreshQuestInfo()
         -- quadro "cheio": os quadros do jogo renovam as ofertas por janela de tempo; confere de novo a cada 15 s
         if State.boardFull and os.clock() - (State.boardFullAt or 0) > 15 and occ < questMaxActive() then
             State.boardFullAt = os.clock()
-            if #Native.offers() > 0 then State.boardFull = false end
+            if #Native.goodOffers() > 0 then State.boardFull = false end
         end
         local secs = State.boardFull and Native.boardRefreshIn() or -1
         State.boardRefreshText = secs >= 0 and ("renova em %ds"):format(math.ceil(secs)) or nil
@@ -3776,8 +3971,8 @@ local function runHub()
 
     ---------------- Janela ----------------
     local window = Instance.new("Frame")
-    window.Size = UDim2.fromOffset(560, 390)
-    window.Position = UDim2.new(0.5, -280, 0.5, -195)
+    window.Size = UDim2.fromOffset(470, 320) -- v9: mais compacto (era 560x390)
+    window.Position = UDim2.new(0.5, -235, 0.5, -160)
     window.BackgroundColor3 = C.bg
     window.BorderSizePixel = 0
     window.Active = true
@@ -3786,14 +3981,14 @@ local function runHub()
     stroke(window, C.stroke)
 
     local topbar = Instance.new("Frame")
-    topbar.Size = UDim2.new(1, 0, 0, 42)
+    topbar.Size = UDim2.new(1, 0, 0, 36)
     topbar.BackgroundTransparency = 1
     topbar.Active = true
     topbar.Parent = window
 
     local logo = Instance.new("Frame")
-    logo.Size = UDim2.fromOffset(26, 26)
-    logo.Position = UDim2.fromOffset(12, 8)
+    logo.Size = UDim2.fromOffset(22, 22)
+    logo.Position = UDim2.fromOffset(10, 7)
     logo.Parent = topbar
     corner(logo, 13)
     paintAccent(logo, "BackgroundColor3")
@@ -3801,20 +3996,20 @@ local function runHub()
     logoT.Size = UDim2.fromScale(1, 1)
     logoT.TextXAlignment = Enum.TextXAlignment.Center
 
-    local title = text(topbar, "Ascendia Hub", 15, C.text, Enum.Font.GothamBold)
-    title.Position = UDim2.fromOffset(46, 4)
-    title.Size = UDim2.new(0, 200, 0, 20)
-    local subtitle = text(topbar, "", 11, C.dim)
-    subtitle.Position = UDim2.fromOffset(46, 22)
-    subtitle.Size = UDim2.new(0, 300, 0, 14)
+    local title = text(topbar, "Ascendia Hub", 14, C.text, Enum.Font.GothamBold)
+    title.Position = UDim2.fromOffset(40, 2)
+    title.Size = UDim2.new(0, 200, 0, 18)
+    local subtitle = text(topbar, "", 10, C.dim)
+    subtitle.Position = UDim2.fromOffset(40, 19)
+    subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v8  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v9  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
         local b = Instance.new("TextButton")
-        b.Size = UDim2.fromOffset(28, 28)
-        b.Position = UDim2.new(1, xOffset, 0, 7)
+        b.Size = UDim2.fromOffset(24, 24)
+        b.Position = UDim2.new(1, xOffset, 0, 6)
         b.BackgroundColor3 = color or C.item
         b.Text = str
         b.Font = Enum.Font.GothamBold
@@ -3825,18 +4020,18 @@ local function runHub()
         corner(b, 8)
         return b
     end
-    local minBtn = topButton("-", -40)
+    local minBtn = topButton("-", -32)
 
     local divider = Instance.new("Frame")
     divider.Size = UDim2.new(1, 0, 0, 1)
-    divider.Position = UDim2.fromOffset(0, 42)
+    divider.Position = UDim2.fromOffset(0, 36)
     divider.BackgroundColor3 = C.stroke
     divider.BorderSizePixel = 0
     divider.Parent = window
 
     local sidebar = Instance.new("ScrollingFrame")
-    sidebar.Size = UDim2.new(0, 132, 1, -52)
-    sidebar.Position = UDim2.fromOffset(8, 48)
+    sidebar.Size = UDim2.new(0, 100, 1, -44)
+    sidebar.Position = UDim2.fromOffset(6, 40)
     sidebar.BackgroundColor3 = C.side
     sidebar.BorderSizePixel = 0
     sidebar.ScrollBarThickness = 0
@@ -3844,15 +4039,15 @@ local function runHub()
     sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
     sidebar.Parent = window
     corner(sidebar, 10)
-    pad(sidebar, 6)
+    pad(sidebar, 4)
     local sideList = Instance.new("UIListLayout")
-    sideList.Padding = UDim.new(0, 4)
+    sideList.Padding = UDim.new(0, 3)
     sideList.SortOrder = Enum.SortOrder.LayoutOrder
     sideList.Parent = sidebar
 
     local content = Instance.new("Frame")
-    content.Size = UDim2.new(1, -156, 1, -52)
-    content.Position = UDim2.fromOffset(148, 48)
+    content.Size = UDim2.new(1, -118, 1, -44)
+    content.Position = UDim2.fromOffset(112, 40)
     content.BackgroundTransparency = 1
     content.Parent = window
 
@@ -3867,12 +4062,35 @@ local function runHub()
     bubble.AutoButtonColor = false
     bubble.Visible = false
     bubble.Parent = gui
-    State.hubFrames = { window, bubble } -- o M1 nunca clica em cima do hub
+    State.hubFrames = { window, bubble } -- o M1 nunca clica em cima do hub (a barra de status entra abaixo)
     corner(bubble, 27)
     paintAccent(bubble, "BackgroundColor3")
     local bubbleRing = stroke(bubble, C.off, 3)
     table.insert(updaters, function()
         bubbleRing.Color = State.farming and C.good or C.off
+    end)
+
+    ---------------- Barra de status (sempre na tela; mostra onde o golpe para) ----------------
+    local hud = Instance.new("TextLabel")
+    hud.Size = UDim2.fromOffset(430, 30)
+    hud.Position = UDim2.new(0.5, -215, 0, 6)
+    hud.BackgroundColor3 = C.bg
+    hud.BackgroundTransparency = 0.25
+    hud.BorderSizePixel = 0
+    hud.Font = Enum.Font.GothamMedium
+    hud.TextSize = 11
+    hud.TextColor3 = C.text
+    hud.TextWrapped = true
+    hud.Text = ""
+    hud.Parent = gui
+    corner(hud, 8)
+    table.insert(State.hubFrames, hud)
+    table.insert(updaters, function()
+        hud.Visible = CONFIG.UI.Hud
+        if not hud.Visible then return end
+        local vi = Native.verdictInput()
+        hud.Text = ("%s | %s\nGolpe: %s"):format(State.farming and "FARM" or "parado",
+            string.sub(tostring(State.status), 1, 70), State.farming and QuestMachine.attackVerdict(vi) or "-")
     end)
 
     local function setMinimized(min)
@@ -3898,14 +4116,14 @@ local function runHub()
     local function newTab(name, icon)
         tabOrder += 1
         local b = Instance.new("TextButton")
-        b.Size = UDim2.new(1, 0, 0, 32)
+        b.Size = UDim2.new(1, 0, 0, 26)
         b.BackgroundColor3 = C.side
         b.AutoButtonColor = false
         b.Font = Enum.Font.GothamMedium
-        b.TextSize = 13
+        b.TextSize = 12
         b.TextColor3 = C.dim
         b.TextXAlignment = Enum.TextXAlignment.Left
-        b.Text = "   " .. icon .. "  " .. name
+        b.Text = "  " .. icon .. " " .. name
         b.LayoutOrder = tabOrder
         b.Parent = sidebar
         corner(b, 8)
@@ -3928,7 +4146,7 @@ local function runHub()
         page.Visible = false
         page.Parent = content
         local list = Instance.new("UIListLayout")
-        list.Padding = UDim.new(0, 8)
+        list.Padding = UDim.new(0, 6)
         list.SortOrder = Enum.SortOrder.LayoutOrder
         list.Parent = page
         local p = Instance.new("UIPadding")
@@ -3949,16 +4167,38 @@ local function runHub()
         f.BackgroundColor3 = C.card
         f.LayoutOrder = cardOrder
         f.Parent = page
-        corner(f, 10)
-        pad(f, 10)
+        corner(f, 8)
+        pad(f, 8)
         local list = Instance.new("UIListLayout")
-        list.Padding = UDim.new(0, 6)
+        list.Padding = UDim.new(0, 4)
         list.SortOrder = Enum.SortOrder.LayoutOrder
         list.Parent = f
         if titleStr then
-            local t = text(f, titleStr, 13, C.text, Enum.Font.GothamBold)
+            -- titulo clicavel: recolhe/expande o cartao (lembrado no perfil) para o hub ocupar menos
+            local t = Instance.new("TextButton")
+            t.BackgroundTransparency = 1
+            t.Font = Enum.Font.GothamBold
+            t.TextSize = 12
+            t.TextColor3 = C.text
+            t.TextXAlignment = Enum.TextXAlignment.Left
             t.Size = UDim2.new(1, 0, 0, 16)
             t.LayoutOrder = 0
+            t.Name = "CardTitle"
+            t.Parent = f
+            local function apply()
+                local collapsed = CONFIG.UI.Collapsed[titleStr] == true
+                t.Text = (collapsed and "+  " or "-  ") .. titleStr
+                for _, ch in ipairs(f:GetChildren()) do
+                    if ch:IsA("GuiObject") and ch ~= t then ch.Visible = not collapsed end
+                end
+            end
+            connect(t.MouseButton1Click, function()
+                CONFIG.UI.Collapsed[titleStr] = CONFIG.UI.Collapsed[titleStr] ~= true
+                apply()
+                markDirty()
+            end)
+            table.insert(State.cardAppliers, apply)
+            t.Text = "-  " .. titleStr
         end
         f:SetAttribute("n", 0)
         return f
@@ -4322,6 +4562,7 @@ local function runHub()
                 (State.questMobs and #State.questMobs > 0) and table.concat(State.questMobs, ", ") or "-",
                 State.questsDone or 0, State.boardFull and ("   (quadro sem quest nova" ..
                     (State.boardRefreshText and (", " .. State.boardRefreshText) or "") .. ")") or "")
+                .. (State.rankStatus and ("\n" .. State.rankStatus) or "")
         end)
     end
     do
@@ -4378,16 +4619,36 @@ local function runHub()
         toggleP(c, "Fazer quests sozinho", nil, "Quest.Enabled")
         toggleP(c, "Achar o quadro sozinho", "Prompt com 'quest' ou setas douradas", "Quest.AutoBoard")
         sliderP(c, "Quests ao mesmo tempo", "Pega ate este numero por visita", "Quest.MaxActive", 1, 3, 1)
-        dropdownP(c, "Melhor quest", "Como escolher no quadro", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
+        dropdownP(c, "Rank minimo", "So pega deste rank para cima (S > A > B)", "Quest.MinRank",
+            { "S", "A", "B", "C", "D", "E", "F" }, { "S", "A ou S", "B, A ou S", "C+", "D+", "E+", "Qualquer" })
+        toggleP(c, "Rank primeiro", "S antes de A antes de B; depois o criterio abaixo", "Quest.RankFirst")
+        toggleP(c, "Aceitar rank menor se faltar", "Desligado: sem S/A/B, so farma mobs", "Quest.AllowLowerRanks")
+        dropdownP(c, "Melhor quest", "Desempate dentro do rank", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
             { "Mais XP por abate", "Mais XP", "Menos abates", "Mob mais perto" })
         toggleP(c, "Bater em outros mobs", "Quando o mob da quest nao esta por perto", "Farm.FarmOthersWhenNoQuestMob")
         sliderP(c, "Busca do mob da quest", "Distancia maxima para ir atras", "Farm.QuestSearchDistance", 100, 5000, 50, " st")
         sliderP(c, "Espera entre visitas ao quadro", nil, "Quest.BoardCooldown", 5, 120, 1, " s")
         sliderP(c, "Abates por quest (reserva)", "So se a tela nao mostrar o progresso. 0 = desliga", "Quest.KillsPerCycle", 0, 100, 1)
         info(c, function()
-            return ("Lido na tela: %s\nUltima escolhida: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
-                State.lastOffer or "-", bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
+            return ("Lido: %s\nUltima escolhida: %s\nRank: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
+                State.lastOffer or "-", State.rankStatus or Native.rankReason() or "ok",
+                bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
         end)
+        info(c, function()
+            -- ofertas do quadro agora (pelo sistema do jogo), com rank e nivel
+            if not Native.questsUsable() then return "Ofertas: (sistema de quests do jogo nao achado)" end
+            local lines = {}
+            for _, o in ipairs(QuestMachine.rankOffers(Native.offers(), CONFIG.Quest.Choose, mobDistance, true)) do
+                if #lines >= 6 then break end
+                table.insert(lines, ("[%s] %s - %s x%s (nv %s)"):format(tostring(o.tier or "?"), o.text, tostring(o.mob),
+                    tostring(o.kills or "?"), tostring(o.level or "?")))
+            end
+            for _, o in ipairs(Native.locked or {}) do
+                if #lines >= 9 then break end
+                table.insert(lines, ("[%s] %s - trancada: nivel %s"):format(tostring(o.tier or "?"), o.text, tostring(o.level)))
+            end
+            return "Ofertas no quadro:\n" .. (#lines > 0 and table.concat(lines, "\n") or "nenhuma de matar agora")
+        end, 11)
         button(c, "Ir ao quadro agora", function()
             manualTask(function(alive)
                 if Native.questsUsable() then nativeTakeQuests(alive) else visitQuestBoard("accept", alive) end
@@ -4428,8 +4689,14 @@ local function runHub()
         local c = card(pCombat, "Diagnostico do ataque (mande print disto)")
         local function diagText()
             local lines = {}
+            local vi = Native.verdictInput()
+            table.insert(lines, "Veredito: " .. QuestMachine.attackVerdict(vi))
+            table.insert(lines, ("Ultimos 10 s: Use chamado %d | enviado %s | caixa %s (achou %s) | acerto enviado %s | dano %d"):format(
+                vi.calls, vi.watching and tostring(vi.sent) or "?", vi.hookOn and tostring(vi.queries) or "?",
+                vi.hookOn and tostring(vi.found) or "?", vi.watching and tostring(vi.hits) or "?", vi.dmg))
             table.insert(lines, ("Metodo agora: %s   Posicao: %s"):format(State.attackUsed,
-                Fly.side and "de lado (chao)" or ("em cima " .. tostring(rawget(Fly, "height") or ""))))
+                Fly.side and "de lado (chao)" or Fly.below and ("embaixo " .. CONFIG.Farm.BelowDepth)
+                    or ("em cima " .. tostring(rawget(Fly, "height") or ""))))
             for _, m in ipairs(ATTACK_ORDER) do
                 local st = State.atkStats[m]
                 if st then
@@ -4451,7 +4718,11 @@ local function runHub()
             if type(setclipboard) == "function" then pcall(setclipboard, diagText()); notify("Diagnostico copiado.")
             else notify("Executor sem setclipboard: mande um print.") end
         end, "plain")
-        button(c, "Zerar contadores", function() table.clear(State.atkStats); State.lastHitAt = nil end, "plain")
+        button(c, "Zerar contadores", function()
+            table.clear(State.atkStats); State.lastHitAt = nil
+            table.clear(Native.counts); table.clear(Native.recent)
+            table.clear(State.attackFailed)
+        end, "plain")
     end
     do
         local c = card(pCombat, "Ataque")
@@ -4517,8 +4788,9 @@ local function runHub()
         toggleP(c, "Altura automatica", "Sem dano desce; levando dano sobe", "Farm.AdaptiveHeight")
         sliderP(c, "Altura minima", nil, "Farm.FlyHeightMin", 0, 10, 0.5, " st")
         sliderP(c, "Altura maxima", nil, "Farm.FlyHeightMax", 5, 25, 0.5, " st")
-        dropdownP(c, "Posicao de ataque", "Auto: em cima so se o golpe alcanca de cima", "Farm.Position",
-            { "Auto", "Above", "Side" }, { "Auto", "Em cima", "De lado (v4)" })
+        dropdownP(c, "Posicao de ataque", "Auto: em cima, depois embaixo, depois de lado", "Farm.Position",
+            { "Auto", "Above", "Below", "Side" }, { "Auto", "Em cima", "Embaixo", "De lado (v4)" })
+        sliderP(c, "Profundidade embaixo", "Modo embaixo (script publico usa 6,5)", "Farm.BelowDepth", 2, 12, 0.5, " st")
         toggleP(c, "Bater de lado se de cima falhar", "Volta ao jeito da v4 sozinho", "Farm.SideFallback")
         sliderP(c, "Distancia de lado", nil, "Farm.SideDistance", 1, 10, 0.5, " st")
         toggleP(c, "Inclinar o corpo para o mob", "Na v5 isso deitava o personagem", "Farm.LookDown")
@@ -4790,6 +5062,7 @@ local function runHub()
             State.toasts = v
         end)
         toggleP(c, "Abrir ja minimizado", nil, "UI.StartMinimized")
+        toggleP(c, "Barra de status no topo", "Status e veredito do golpe, sempre visivel", "UI.Hud")
     end
     local unloadBtn
     do
@@ -4804,6 +5077,7 @@ local function runHub()
         info(c, function() return table.concat(State.log, "\n") end)
     end
 
+    for _, apply in ipairs(State.cardAppliers) do apply() end
     selectTab("Inicio")
     refreshProfiles()
     State.toasts = CONFIG.UI.Notifications
@@ -4942,9 +5216,10 @@ local function runHub()
         if not ok then Native.status = "erro ao ler modulos: " .. tostring(err) end
         if not State.running then return end
         pcall(Native.installHook)
+        pcall(Native.installRequestWatch)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v8 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v9 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

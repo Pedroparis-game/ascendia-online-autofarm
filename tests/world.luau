@@ -47,6 +47,7 @@ local function spawnMob(kind, pos)
     h.Health = 30
     h.Parent = m
     m:SetAttribute("MobType", kind)
+    if SIM.iframesAll then m:SetAttribute("IFramesUntil", 1000000 + SIM.time + 1000) end
     m.Parent = mobsFolder
     WORLD.mobs[m] = kind
     return m
@@ -314,6 +315,10 @@ function Hitbox.Spawn(character, config)
 end
 local HitboxModule = { Spawn = Hitbox.Spawn }
 module("HitboxController", Controllers, HitboxModule)
+-- Classe de pedidos de rede (NetRay.Client.RequestClient): o golpe manda "Use" e, achando alvo, "HitConfirm".
+local RequestClient = {}
+function RequestClient.Request(obj, data) SIM.reqLog = (SIM.reqLog or 0) + 1; return true end
+local WeaponReqObj = { Name = "WeaponRequest" }
 local Weapon = {}
 function Weapon.Equip(_) SIM.nativeEquipped = true; SIM.nativeEquips = (SIM.nativeEquips or 0) + 1 end
 function Weapon.Use()
@@ -324,8 +329,15 @@ function Weapon.Use()
         return
     end
     SIM.lastAccepted = SIM.time
+    RequestClient.Request(WeaponReqObj, { Request = "Use" })
     local targets = HitboxModule.Spawn(char, { debugDuration = 0.3, size = Vector3.new(6, 6, 6), offset = CFrame.new(0, 0, -3) })
-    if targets[1] then SIM.nativeHits = (SIM.nativeHits or 0) + 1; WORLD.damageMob(targets[1]) else SIM.nativeMiss = (SIM.nativeMiss or 0) + 1 end
+    if targets[1] then
+        RequestClient.Request(WeaponReqObj, { Request = "HitConfirm" })
+        SIM.nativeHits = (SIM.nativeHits or 0) + 1
+        if not SIM.serverRejectsHits then WORLD.damageMob(targets[1]) end -- servidor pode recusar (distancia)
+    else
+        SIM.nativeMiss = (SIM.nativeMiss or 0) + 1
+    end
 end
 module("WeaponController", Controllers, Weapon)
 module("Stand", Controllers, { IsOut = function() return false end })
@@ -340,9 +352,9 @@ local LevelV = Instance.new("IntValue"); LevelV.Name = "Level"; LevelV.Value = 5
 
 -- Quests: 4 de matar validas (XP/abate: Wolf 150, Splatter 40, Purge 25, Chores 20), 1 de nivel alto, 1 de coletar
 local Defs = {
-    WolfTrouble = { Name = "Wolf Trouble", Objective = { Kind = "Defeat", Mob = "Direwolf", Count = 2 }, Tier = "C", LevelRequirement = 3, Rewards = { XP = 300 } },
-    SlimeSplatter = { Name = "Slime Splatter", Objective = { Kind = "Defeat", Mob = "Slime", Count = 3 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 120 } },
-    SlimePurge = { Name = "Slime Purge", Objective = { Kind = "Defeat", Mob = "Slime", Count = 8 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 200 } },
+    WolfTrouble = { Name = "Wolf Trouble", Objective = { Kind = "Defeat", Mob = "Direwolf", Count = 2 }, Tier = "A", LevelRequirement = 3, Rewards = { XP = 300 } },
+    SlimeSplatter = { Name = "Slime Splatter", Objective = { Kind = "Defeat", Mob = "Slime", Count = 3 }, Tier = "B", LevelRequirement = 1, Rewards = { XP = 120 } },
+    SlimePurge = { Name = "Slime Purge", Objective = { Kind = "Defeat", Mob = "Slime", Count = 8 }, Tier = "B", LevelRequirement = 1, Rewards = { XP = 200 } },
     SlimeChores = { Name = "Slime Chores", Objective = { Kind = "Defeat", Mob = "Slime", Count = 5 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 100 } },
     EliteHunt = { Name = "Elite Hunt", Objective = { Kind = "Defeat", Mob = "Slime", Count = 1 }, Tier = "S", LevelRequirement = 50, Rewards = { XP = 9999 } },
     GatherHerbs = { Name = "Gather Herbs", Objective = { Kind = "Collect", Item = "Herb", Count = 1 }, Tier = "S", LevelRequirement = 1, Rewards = { XP = 9999 } },
@@ -385,7 +397,8 @@ function Net:RegisterRequestEvent(name)
         return promise(reply)
     end }
 end
-module("NetRay", Packages, Net)
+local netModule = module("NetRay", Packages, Net)
+module("RequestClient", folder("Client", netModule), RequestClient)
 -- Abate conta nas quests do jogo; completa sozinha (entrega automatica, como o script publico supoe)
 WORLD.nativeKill = function(kind)
     for _, v in ipairs(Active:GetChildren()) do

@@ -59,6 +59,31 @@ do
     check("decide v8: bau pronto -> abre antes de lutar", QM.decide(with({ chestReady = true, quests = { { cur = 0, max = 3 } } })) == "CLAIM")
     check("decide v8: vida baixa ainda vem antes do bau", QM.decide(with({ chestReady = true, lowHealth = true })) == "REST")
     check("decide v8: completa com quadro em espera -> nao fica parado", QM.decide(with({ quests = { { cur = 3, max = 3 } }, boardReady = false })) ~= "TURN_IN")
+    -- v9: rank
+    local ro = { { id = "f", tier = "F", xp = 900, kills = 1 }, { id = "b", tier = "B", xp = 10, kills = 5 },
+        { id = "s", tier = "S", xp = 50, kills = 9 }, { id = "a", tier = "A", xp = 20, kills = 2 }, { id = "u", xp = 5, kills = 5 } }
+    local okR, fb = QM.filterRanks(ro, "B", false)
+    check("rank: filtro B+ tira o F e deixa quem nao tem rank", #okR == 4 and not fb, tostring(#okR))
+    local onlyF = { { id = "f", tier = "F" } }
+    local none, fb2 = QM.filterRanks(onlyF, "B", false)
+    check("rank: so F no quadro e sem permissao -> nenhuma", #none == 0 and not fb2)
+    local some, fb3 = QM.filterRanks(onlyF, "B", true)
+    check("rank: so F e 'aceitar menor' ligado -> pega o F", #some == 1 and fb3)
+    check("rank: ordem S > A > B > sem rank, mesmo com XP pior", ids(QM.rankOffers(okR, "XpPerKill", nil, true)) == "sabu",
+        ids(QM.rankOffers(okR, "XpPerKill", nil, true)))
+    check("rank: lido na tela ('Rank S', '[A]', 'B-Rank')",
+        (QM.parseOffer("Wolf Hunt Rank S Defeat 2", mobs) or {}).tier == "S"
+        and (QM.parseOffer("[A] Slime Purge 0/8", mobs) or {}).tier == "A"
+        and (QM.parseOffer("B-Rank Slime x3", mobs) or {}).tier == "B")
+    local V = QM.attackVerdict
+    check("veredito: jogo nao enviou o golpe", string.find(V({ calls = 10, sent = 0, queries = 0, found = 0, hits = 0, dmg = 0,
+        watching = true, hookOn = true }), "nao enviou", 1, true) ~= nil)
+    check("veredito: caixa nao achou o mob", string.find(V({ calls = 10, sent = 10, queries = 10, found = 0, hits = 0, dmg = 0,
+        watching = true, hookOn = true }), "nao achou", 1, true) ~= nil)
+    check("veredito: servidor recusou", string.find(V({ calls = 10, sent = 10, queries = 10, found = 10, hits = 10, dmg = 0,
+        watching = true, hookOn = true }), "recusou", 1, true) ~= nil)
+    check("veredito: batendo", string.find(V({ calls = 10, sent = 10, queries = 10, found = 10, hits = 10, dmg = 4,
+        watching = true, hookOn = true }), "batendo", 1, true) ~= nil)
     local TL = H._test.travelLimit
     check("viagem: limite minimo de 20 s", TL(10, 70) == 20, tostring(TL(10, 70)))
     check("viagem longa: 1400 st a 70 st/s -> 42 s (antes cortava em 30)", math.abs(TL(1400, 70) - 42) < 0.01, tostring(TL(1400, 70)))
@@ -87,7 +112,7 @@ T.bubble.InputBegan:Fire(inputObj("MouseButton1", 100, 100))
 UIS.InputChanged:Fire(inputObj("MouseMovement", 160, 130))
 UIS.InputEnded:Fire(inputObj("MouseButton1", 160, 130))
 runSim(0.1)
-check("arrastar a bolinha move e continua minimizado", T.bubble.Position.X.Offset == p0.X.Offset + 60 and T.window.Visible == false)
+check("arrastar a bolinha move e continua minimizado", math.abs(T.bubble.Position.X.Offset - (p0.X.Offset + 60 / CONFIG.UI.Scale)) < 0.01 and T.window.Visible == false)
 T.bubble.InputBegan:Fire(inputObj("Touch", 160, 130))
 UIS.InputEnded:Fire(inputObj("Touch", 161, 131))
 runSim(0.1)
@@ -338,6 +363,11 @@ check("pegou as 3 melhores primeiro: Wolf, Splatter, Purge",
 local badTake = false
 for _, id in ipairs(WORLD.nativeTakeLog) do if id == "EliteHunt" or id == "GatherHerbs" then badTake = true end end
 check("nunca pegou quest de nivel alto nem de coletar", not badTake)
+local tookF = false
+for _, id in ipairs(WORLD.nativeTakeLog) do if id == "SlimeChores" then tookF = true end end
+check("rank: com minimo B nunca pegou a quest rank F", not tookF, table.concat(WORLD.nativeTakeLog, ","))
+check(("diagnostico conta golpes enviados (%d) e acertos (%d)"):format(N.counts.sent or 0, N.counts.hitsent or 0),
+    (N.counts.sent or 0) > 0 and (N.counts.hitsent or 0) > 0 and N.reqHooked ~= nil)
 check("chegou a 3 quests do jogo ao mesmo tempo", SIM.maxNativeActive == 3, tostring(SIM.maxNativeActive))
 check(("quests completas pelo jogo: %d (hub contou %d)"):format(WORLD.nativeCompleted, (State.questsDone or 0) - done0),
     WORLD.nativeCompleted >= 4 and (State.questsDone or 0) - done0 >= WORLD.nativeCompleted - 2) -- as do ultimo segundo, com o farm ja parado, nao sao lidas
@@ -386,7 +416,7 @@ for _ = 1, 60 do
     end
     table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s pos=%.0f,%.0f,%.0f baus=%d"):format(SIM.time,
         tostring(State.action), State.status, tostring(State.questText), root.Position.X, root.Position.Y, root.Position.Z,
-        SIM.chestsOpened))
+        SIM.chestsOpened) .. " recusa=" .. tostring(SIM.lastChestRefusal) .. " erro=" .. tostring(State.lastChestError))
 end
 T.setFarming(false)
 runSim(1)
@@ -396,6 +426,7 @@ check(("bau: quests entregues pelo bau %d (hub contou %d)"):format(WORLD.nativeC
     WORLD.nativeCompleted - done9 >= 4 and (State.questsDone or 0) - qd9 >= WORLD.nativeCompleted - done9 - 1)
 check(("bau: voltou ao quadro e pegou %d quests novas"):format(#WORLD.nativeTakeLog - takes9), #WORLD.nativeTakeLog - takes9 >= 4)
 check(("bau: quest completa esperou no maximo %.0f s"):format(maxWait), maxWait < 50)
+if maxWait >= 50 then for _, l in ipairs(SIM.trace) do realPrint("  trace9: " .. l) end end
 check("bau: nunca pediu o bau de outro jogador", SIM.foreignChestRequests == 0)
 check(("bau: continuou matando (%d)"):format(WORLD.kills - kills9), WORLD.kills - kills9 >= 10)
 
@@ -442,6 +473,18 @@ check(("quadro renovou: pegou %d quests"):format(#WORLD.nativeTakeLog - takes9c)
 SIM.chestMode = false
 for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end -- sem o modo bau, quests completas do modo bau nunca sairiam
 table.clear(State.doneStuck)
+
+-- 9c2) Chegar perto de verdade: o raio vale para o destino (antes parava ate 2x mais longe -> "Too far")
+do
+    local dest = root.Position + Vector3.new(120, 0, 40)
+    local okArr, doneArr = nil, false
+    task.spawn(function() okArr = T.goNear(dest, 8, function() return true end); doneArr = true end)
+    runSim(15)
+    local dArr = (root.Position - dest).Magnitude
+    T.Fly.active = false
+    runSim(0.2)
+    check(("chegada: parou a %.1f st do destino (limite 8)"):format(dArr), doneArr and okArr and dArr <= 8.5)
+end
 
 -- 9d) Preso (servidor puxa de volta): sobe, tenta de novo e desiste sem travar
 local stuck0 = State.stuckCount or 0
@@ -498,6 +541,98 @@ T.Native.chests = realChests
 check(("anti-travamento: reiniciou o loop %d vez(es)"):format(State.loopRestarts - r0), frozeOnce and State.loopRestarts - r0 == 1)
 check(("anti-travamento: voltou a farmar (%d abates)"):format(WORLD.kills - k9f), WORLD.kills - k9f >= 2)
 CONFIG.Safety.Watchdog = 120
+
+-- 10) v9: rank, posicao embaixo, ataque do jogo nunca desligado para sempre, mob invulneravel
+do
+    -- so S pedido: a unica S pede nivel 50 -> nao pega nada e explica; com "aceitar menor" pega as outras
+    CONFIG.Quest.MinRank, CONFIG.Quest.AllowLowerRanks = "S", false
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    State.boardFull, State.nextBoardVisit = false, 0
+    local t0 = #WORLD.nativeTakeLog
+    hum.Health = 100
+    T.setFarming(true)
+    runSim(20)
+    local st = tostring(State.rankStatus) .. " | " .. tostring(State.status)
+    check("rank S sem quest S liberada: nao pega nada", #WORLD.nativeTakeLog == t0, table.concat(WORLD.nativeTakeLog, ",", t0 + 1))
+    check("rank S: explica que a S pede nivel 50", string.find(st, "nivel 50", 1, true) ~= nil, st)
+    CONFIG.Quest.AllowLowerRanks = true
+    State.boardFull, State.nextBoardVisit = false, 0
+    runSim(70)
+    check(("aceitar rank menor ligado: pegou %d"):format(#WORLD.nativeTakeLog - t0), #WORLD.nativeTakeLog - t0 >= 1)
+    T.setFarming(false)
+    runSim(1)
+    CONFIG.Quest.MinRank, CONFIG.Quest.AllowLowerRanks = "B", false
+
+    -- posicao embaixo do mob: acerta pelo jogo e nao apanha
+    CONFIG.Farm.Position = "Below"
+    local h0, d0 = SIM.nativeHits, SIM.damageTaken
+    hum.Health = 100
+    T.setFarming(true)
+    runSim(30)
+    local below = T.Fly.below
+    T.setFarming(false)
+    runSim(1)
+    check(("embaixo: acertou %d vezes, dano levado %.0f"):format(SIM.nativeHits - h0, SIM.damageTaken - d0),
+        below and SIM.nativeHits - h0 >= 10 and SIM.damageTaken - d0 < 5)
+    CONFIG.Farm.Position = "Auto"
+
+    -- servidor recusa os acertos: o veredito diz isso, e o ataque do jogo volta depois de 60 s
+    SIM.serverRejectsHits = true
+    table.clear(State.attackFailed)
+    hum.Health = 100
+    T.setFarming(true)
+    local verdict
+    for _ = 1, 50 do
+        runSim(0.5)
+        local v = QM.attackVerdict(N.verdictInput())
+        if string.find(v, "recusou", 1, true) then verdict = v end
+    end
+    check("veredito na tela quando o servidor recusa", verdict ~= nil, QM.attackVerdict(N.verdictInput()))
+    local failedOnce = State.attackFailed.Native ~= nil
+    SIM.serverRejectsHits = false
+    runSim(75)
+    T.setFarming(false)
+    runSim(1)
+    check("ataque do jogo pulado por um tempo e depois testado de novo", failedOnce and State.attackFailed.Native == nil
+        and State.attackUsed == "Jogo", tostring(failedOnce) .. "/" .. tostring(State.attackUsed))
+
+    -- mob invulneravel (acabou de nascer) nao e alvo
+    local inv = 0
+    local function shield()
+        inv = 0
+        for m in pairs(WORLD.mobs) do m:SetAttribute("IFramesUntil", workspace:GetServerTimeNow() + 1000); inv += 1 end
+    end
+    SIM.iframesAll = true
+    shield()
+    runSim(1)
+    local u0 = N.counts.calls or 0
+    hum.Health = 100
+    T.setFarming(true)
+    for _ = 1, 20 do shield(); runSim(0.5) end
+    T.setFarming(false)
+    runSim(1)
+    check(("mobs invulneraveis (%d) nao viram alvo"):format(inv), (N.counts.calls or 0) == u0, tostring((N.counts.calls or 0) - u0))
+    SIM.iframesAll = false
+    for m in pairs(WORLD.mobs) do m:SetAttribute("IFramesUntil", nil) end
+end
+
+-- 11) Hub compacto: janela menor e cartoes que recolhem
+check("hub compacto: janela 470x320", T.window.Size.X.Offset == 470 and T.window.Size.Y.Offset == 320)
+do
+    local title
+    for _, page in pairs(T.tabs) do
+        for _, f in ipairs(page:GetChildren()) do
+            local t = f:FindFirstChild("CardTitle")
+            if t and string.find(t.Text, "Floor", 1, true) then title = t end
+        end
+    end
+    check("cartao 'Floor' comeca recolhido", title ~= nil and string.sub(title.Text, 1, 1) == "+", title and title.Text)
+    if title then
+        title.MouseButton1Click:Fire()
+        runSim(0.1)
+        check("tocar no titulo abre o cartao", string.sub(title.Text, 1, 1) == "-" and CONFIG.UI.Collapsed.Floor == false)
+    end
+end
 
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
 CONFIG.Native.Enabled = false

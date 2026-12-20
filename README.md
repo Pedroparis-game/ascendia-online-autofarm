@@ -1,4 +1,4 @@
-# Ascendia Hub v8 (Ascendia Online, Roblox)
+# Ascendia Hub v9 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,30 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v9 (só quests S/A/B, ataque, hub compacto)
+
+**Quests só dos ranks bons.** O hub lê o rank (Tier) de cada oferta direto dos dados do jogo e só pega do **rank mínimo para cima** (padrão **B**: pega S, A e B, nessa ordem). Rank F e os outros abaixo do mínimo são ignorados. Se não houver nenhuma S/A/B que o seu nível deixe pegar, ele **não pega nada e só farma mobs**, e mostra o motivo na tela, por exemplo "rank S pede nível 50 (você: 5)". A opção **Aceitar rank menor se faltar** (desligada) muda isso. A aba Quest lista as ofertas do quadro com rank e nível, inclusive as trancadas por nível.
+
+**Ataque.** O vídeo da v7 mostrou o golpe do jogo tirando vida. Foram encontrados três motivos para ele parar:
+- Depois de 6 s sem dano numa luta (por exemplo, um mob invulnerável logo depois de nascer), o hub **desligava o ataque do jogo até recarregar** e passava para o clique, que não funciona no PC. Agora o método só fica de fora por 60 s, e antes disso ele tenta **em cima, embaixo do mob** (como o script público do jogo faz) **e de lado**.
+- Mobs com `IFramesUntil` no futuro (invulneráveis) não viram mais alvo.
+- A identidade da thread agora é refeita antes de cada chamada ao jogo, como o script público faz a cada passo, porque alguns executores a perdem depois de uma espera.
+- O golpe do jogo é chamado a cada 0,1 s. O próprio jogo controla o cooldown.
+
+**Diagnóstico na tela.** Uma **barra fixa no topo** mostra o status e onde o golpe está parando, com base nos últimos 10 s:
+- "o jogo não enviou o golpe": a arma está guardada, o menu do jogo está aberto ou o personagem está atordoado;
+- "a caixa do golpe não achou o mob": problema de posição ou alcance;
+- "acerto enviado, mas a vida não caiu": o servidor recusou;
+- "batendo".
+
+Para isso o hub só **conta** os pedidos `WeaponRequest` (`Use` e `HitConfirm`) que o jogo envia, sem mudar nenhum deles. A aba Combate mostra os números.
+
+**Chegada no quadro e no baú.** O voo parava até 2x mais longe do que devia do destino. Isso podia fazer o quadro ou o baú recusarem por distância ("Too far" na simulação). Foi corrigido.
+
+**Hub compacto.** A janela agora tem 470x320 (antes 560x390), com escala 0,9, barra lateral e textos menores. Os cartões recolhem com um toque no título, e os menos usados já começam recolhidos. A barra de status pode ser desligada em Config > Interface.
+
+Simulação: **132 de 132 testes passaram em 6 execuções seguidas.**
 
 ## Novidades da v8 (não voltava para pegar missão)
 
@@ -87,9 +111,9 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 | Aba | Configurações |
 |---|---|
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
-| Quest | Quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
-| Combate | **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
-| Movimento | Voar ou andar, velocidade do voo, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
+| Quest | **Rank mínimo (S/A/B...), rank primeiro, aceitar rank menor se faltar, lista de ofertas com rank e nível**, quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
+| Combate | **Veredito do golpe (barra no topo e diagnóstico)**, **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
+| Movimento | Voar ou andar, velocidade do voo, **posição (Auto, em cima, embaixo, de lado) e profundidade embaixo**, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |
 | Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**, **espera máxima de vida**, **anti-travamento**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |
 
@@ -124,7 +148,10 @@ Na v8 entraram mais testes no mundo simulado:
 
 `luau-compile` passou (código de saída 0). O `luau-analyze` só reclama das globais do executor e diz que a função da interface é grande demais para checar os tipos (é só um limite do verificador, o código compila e roda na simulação).
 
-**O que a simulação NÃO prova:** ela não é o Roblox, e os sistemas do jogo nela são imitações escritas a partir do script público. **Nada da v8 foi testado dentro do jogo.** Não se sabe ainda:
+**O que a simulação NÃO prova:** ela não é o Roblox, e os sistemas do jogo nela são imitações escritas a partir do script público. **Nada da v9 foi testado dentro do jogo.** Não se sabe ainda:
+- quais ranks o quadro oferece no seu nível (se S/A/B pedirem nível alto, o hub não pega quest e só farma até você subir);
+- se `NetRay.Client.RequestClient` existe nesta versão do jogo (sem ele, a barra mostra "?" nos números de envio, mas o resto funciona);
+- se ficar embaixo do mob funciona no seu executor (o script público faz isso);
 - se o baú da quest aparece mesmo fora de combate, onde aparece e quanto tempo leva (o hub espera até 30 s, ajustável);
 - se `workspace.QuestChests`, os atributos do baú (`OwnerUserId`, `ChestId`, `SpawnedAt`, `RevealOnLook`) e o canal `QuestChest` existem nesta versão do jogo (vieram do script público, não medi);
 - se a quest completa sai da lista quando o baú é aberto;
