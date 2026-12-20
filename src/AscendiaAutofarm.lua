@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v15 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v16 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 15,
+    Version = 16,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -62,6 +62,14 @@ local DEFAULT_CONFIG = {
         CalibratedInterval = nil, -- s; medido pelo modo Auto (salvo no perfil)
         SkipContested = true,     -- pula mob que outro jogador esta batendo
         ContestRadius = 14,
+    },
+    Buff = {
+        Enabled = true,   -- aperta a tecla do modo forte (pedido do usuario: tecla H) durante as missoes
+        Key = "H",
+        When = "Quest",   -- "Quest" (qualquer missao em andamento) | "Combat" (so batendo no mob da missao)
+        Retry = 8,        -- s entre tentativas quando o modo nao ligou (cooldown/recurso)
+        BlindRetry = 60,  -- s entre apertos quando o hub ainda nao sabe ler se o modo esta ligado
+        ActiveAttr = nil, -- atributo que fica true com o modo ligado (aprendido no primeiro aperto)
     },
     Skills = {
         Enabled = false,
@@ -736,6 +744,7 @@ local function loadProfile(name)
         if type(data.Quest) == "table" then data.Quest.Choose, data.Quest.RankFirst, data.Quest.BossOnlyWhenUp = nil, nil, nil end
         data.Version = 15
     end
+    if data.Version == 15 then data.Version = 16 end -- v15 -> v16: so campos novos (modo da tecla H)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -2026,6 +2035,7 @@ function Native.init()
     Native.Quests = nativeRequire(mods, { "Data", "Quests" })
     Native.Mobs = nativeRequire(mods, { "Data", "Mobs" }) -- GetByName(mob).boss/.miniboss (script publico)
     Native.Weapons = nativeRequire(mods, { "Data", "Weapons" }) -- GetByName(arma) -> perfil (script publico)
+    Native.SkillData = nativeRequire(mods, { "Data", "Skills" }) -- Get(id).ToggleAttribute (script publico)
     Native.Net = nativeRequire(mods, { "Packages", "NetRay" })
     Native.ok = Native.Weapon ~= nil and type(Native.Weapon.Use) == "function"
     local q, net = Native.Quests, Native.Net
@@ -2334,6 +2344,101 @@ function Native.weaponLoop()
         task.wait(1) -- no maximo 1 conferencia por segundo, mesmo com muitos itens chegando
         while State.running and os.clock() - t0 < 3 and not Native.weaponPoke do task.wait(0.25) end
         Native.weaponPoke = false
+    end
+end
+
+-- Modo forte da tecla H ------------------------------------------------------------------------
+-- A tecla H LIGA e DESLIGA o modo, entao o hub so aperta quando sabe (ou acha) que ele esta desligado.
+-- Estado: atributos booleanos do personagem/jogador. Os do jogo vem de Data.Skills.Get(id).ToggleAttribute
+-- (ids KarmaAwakening, SpineImplant, DemonMark, vistos no script publico; nao medidos); o resto e aprendido:
+-- no primeiro aperto, o atributo que virou true e o do modo.
+Native.BUFF_IDS = { "KarmaAwakening", "SpineImplant", "DemonMark" }
+function Native.buffAttrs()
+    local list = {}
+    if CONFIG.Buff.ActiveAttr then table.insert(list, CONFIG.Buff.ActiveAttr) end
+    local D = Native.SkillData
+    if type(D) == "table" and type(D.Get) == "function" then
+        for _, id in ipairs(Native.BUFF_IDS) do
+            local ok, def = pcall(D.Get, id)
+            local a = ok and type(def) == "table" and def.ToggleAttribute
+            if type(a) == "string" and not table.find(list, a) then table.insert(list, a) end
+        end
+    end
+    return list
+end
+-- true/false com algum atributo conhecido; nil = ainda nao sabe ler o estado
+function Native.buffActive()
+    local attrs = Native.buffAttrs()
+    if #attrs == 0 then return nil end
+    local char = LocalPlayer.Character
+    for _, a in ipairs(attrs) do
+        if (char and char:GetAttribute(a) == true) or LocalPlayer:GetAttribute(a) == true then return true, a end
+    end
+    return false
+end
+function Native.boolSnapshot()
+    local snap = {}
+    local char = LocalPlayer.Character
+    for n, v in pairs(char and char:GetAttributes() or {}) do if type(v) == "boolean" then snap[n] = v end end
+    for n, v in pairs(LocalPlayer:GetAttributes()) do if type(v) == "boolean" and snap[n] == nil then snap[n] = v end end
+    return snap
+end
+-- Atributo que ligou entre dois retratos (pura): o unico que foi de false/nil para true.
+function QuestMachine.flippedOn(before, after)
+    local found
+    for n, v in pairs(after) do
+        if v == true and before[n] ~= true then
+            if found then return nil end -- mais de um: ambiguo, nao aprende
+            found = n
+        end
+    end
+    return found
+end
+
+function Native.buffTick(want)
+    local B = CONFIG.Buff
+    if not B.Enabled then State.buffStatus = "desligado"; return end
+    local active, attr = Native.buffActive()
+    if active then State.buffStatus = ("ligado (%s)"):format(attr); return end
+    if not want then State.buffStatus = "esperando missao" .. (B.When == "Combat" and " e luta" or ""); return end
+    if os.clock() < (Native.buffNext or 0) then return end
+    local before = Native.boolSnapshot()
+    pressKey(B.Key)
+    State.buffPresses = (State.buffPresses or 0) + 1
+    task.wait(1.2)
+    local nowActive = Native.buffActive()
+    if nowActive then
+        State.buffActivations = (State.buffActivations or 0) + 1
+        Native.buffNext = os.clock() + 2
+        State.buffStatus = "ligado"
+        return
+    end
+    local flipped = QuestMachine.flippedOn(before, Native.boolSnapshot())
+    if flipped then
+        B.ActiveAttr = flipped
+        markDirty()
+        State.buffActivations = (State.buffActivations or 0) + 1
+        Native.buffNext = os.clock() + 2
+        State.buffStatus = ("ligado (aprendi: %s)"):format(flipped)
+        notify(("Modo da tecla %s ligado. Aprendi que ele aparece como '%s'."):format(B.Key, flipped))
+    elseif nowActive == false then
+        Native.buffNext = os.clock() + B.Retry -- conhecido e ainda desligado: recarga ou sem recurso
+        State.buffStatus = ("apertei %s, nao ligou (recarga?); de novo em %ds"):format(B.Key, B.Retry)
+    else
+        Native.buffNext = os.clock() + B.BlindRetry -- sem saber ler o estado: aperta pouco para nao desligar
+        State.buffStatus = ("apertei %s, mas nao sei ler se ligou; de novo em %ds"):format(B.Key, B.BlindRetry)
+    end
+end
+function Native.buffLoop()
+    while State.running do
+        local want = false
+        if State.farming and CONFIG.Quest.Enabled then
+            for _, q in ipairs(State.questList or {}) do if q.cur < q.max then want = true end end
+            if CONFIG.Buff.When == "Combat" then want = want and State.action == "FARM_QUEST" end
+        end
+        local ok, err = pcall(Native.buffTick, want)
+        if not ok then State.buffStatus = "erro: " .. tostring(err) end
+        task.wait(0.5)
     end
 end
 
@@ -4730,7 +4835,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v15  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v16  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -5524,6 +5629,20 @@ local function runHub()
         button(c, "Esquecer pedido de equipar", function() CONFIG.Native.EquipLearned = nil; Native.equipReq = nil; markDirty() end, "plain")
     end
     do
+        local c = card(pCombat, "Modo forte (tecla)")
+        toggleP(c, "Ligar o modo nas missoes", "Aperta a tecla so com o modo desligado", "Buff.Enabled")
+        input(c, "Tecla do modo", "Ex.: H", function() return CONFIG.Buff.Key end,
+            function(t) t = string.upper(t or ""); if t ~= "" and Enum.KeyCode[t] then CONFIG.Buff.Key = t; markDirty() end end, "H")
+        dropdownP(c, "Quando ligar", nil, "Buff.When", { "Quest", "Combat" }, { "Missao em andamento", "So batendo no mob" })
+        sliderP(c, "Tentar de novo (recarga)", "Modo conhecido que nao ligou", "Buff.Retry", 2, 60, 1, " s")
+        info(c, function()
+            return ("Modo: %s\nApertos: %d | vezes ligado: %d\nLeitura do estado: %s"):format(State.buffStatus or "-",
+                State.buffPresses or 0, State.buffActivations or 0,
+                CONFIG.Buff.ActiveAttr and ("atributo " .. CONFIG.Buff.ActiveAttr) or (#Native.buffAttrs() > 0 and "dados do jogo" or "ainda nao aprendida"))
+        end)
+        button(c, "Esquecer o estado aprendido", function() CONFIG.Buff.ActiveAttr = nil; markDirty() end, "plain")
+    end
+    do
         local c = card(pCombat, "Skills")
         toggleP(c, "Usar skills", nil, "Skills.Enabled")
         listInputP(c, "Teclas das skills", "Ex.: Q, E, R", "Skills.Keys", "Q, E")
@@ -6014,9 +6133,10 @@ local function runHub()
         if bp then connect(bp.ChildAdded, function() Native.weaponPoke = true end) end
         local pdata = LocalPlayer:FindFirstChild("Data")
         if pdata then connect(pdata.DescendantAdded, function() Native.weaponPoke = true end) end
+        task.spawn(Native.buffLoop)
         Native.weaponLoop()
     end)
-    notify("Ascendia Hub v15 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v16 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

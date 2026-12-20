@@ -1,4 +1,4 @@
-# Ascendia Hub v15 (Ascendia Online, Roblox)
+# Ascendia Hub v16 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,22 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v16 (modo forte da tecla H)
+
+- **Liga sozinho o modo da tecla H** sempre que há missão em andamento. A tecla pode ser trocada em **Combate > Modo forte**. Também dá para ligar só durante a luta com o mob da missão.
+- A tecla **liga e desliga** o modo. Por isso o hub só aperta quando sabe que o modo está desligado, e nunca o desliga.
+  - Para saber o estado, ele lê os atributos do próprio jogo: `ToggleAttribute` de Karma Awakening, Spine Implant e Demon Mark em `Data.Skills`. Esses nomes vêm do script público e **não foram medidos**.
+  - Se o modo da tecla H for outro, ele **aprende no primeiro aperto**: o atributo do personagem que virou "true" passa a ser o do modo.
+  - Quando o modo acaba, ele aperta de novo. Se o modo não ligou, por exemplo em recarga, tenta de novo a cada 8 s.
+  - Se o hub ainda não sabe ler o estado, só aperta a cada 60 s, para não desligar o modo por engano.
+
+Simulação: **196 de 196 testes passaram em 10 execuções seguidas**. No teste, o modo dura 20 s e tem 15 s de recarga:
+- sem missão, o hub não apertou nada;
+- com missão, aprendeu o atributo, ligou o modo 3 vezes em 90 s e o deixou ligado 57% do tempo, que é o máximo possível;
+- nunca desligou o modo apertando de novo.
+
+**Não testado no jogo.**
 
 ## Novidades da v15 (XP acima de tudo, bosses e chegar nos inimigos)
 

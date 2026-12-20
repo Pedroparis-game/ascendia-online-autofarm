@@ -1000,6 +1000,43 @@ do
     runSim(1)
 end
 
+-- 18) v16: modo forte da tecla H sempre ligado durante as missoes, sem nunca desligar apertando de novo
+do
+    check("modo H: acha o atributo que ligou", QM.flippedOn({ A = false, B = true }, { A = true, B = true }) == "A")
+    check("modo H: dois ligando juntos e ambiguo, nao aprende", QM.flippedOn({}, { A = true, B = true }) == nil)
+    -- sem missao: nao aperta
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    SIM.noOffers = true
+    State.boardFull, State.boardFullAt = true, os.clock()
+    CONFIG.Buff.Enabled, CONFIG.Buff.ActiveAttr = true, nil
+    local p0 = SIM.hPresses
+    hum.Health = 100
+    T.setFarming(true)
+    runSim(8)
+    check(("modo H: sem missao nao apertou (%d)"):format(SIM.hPresses - p0), SIM.hPresses - p0 == 0)
+    -- com missao: liga, aprende o atributo, religa quando acaba e nunca desliga apertando
+    SIM.noOffers = false
+    State.boardFull, State.nextBoardVisit = false, 0
+    for _, v in ipairs(nativeActive.Parent:FindFirstChild("Taken"):GetChildren()) do v:Destroy() end
+    local on0, off0 = SIM.hModeOn, SIM.hModeOff
+    local onTime, total = 0, 0
+    SIM.trace = {}
+    for _ = 1, 180 do
+        runSim(0.5)
+        local open = false
+        for _, v in ipairs(nativeActive:GetChildren()) do open = true end
+        if open then total += 0.5; if char:GetAttribute("HMode") then onTime += 0.5 end end
+    end
+    T.setFarming(false)
+    runSim(1)
+    check(("modo H: aprendeu o estado (%s)"):format(tostring(CONFIG.Buff.ActiveAttr)), CONFIG.Buff.ActiveAttr == "HMode", tostring(State.buffStatus))
+    check(("modo H: ligou %d vezes em 90 s (dura 20 s, recarga 15 s)"):format(SIM.hModeOn - on0), SIM.hModeOn - on0 >= 3)
+    check(("modo H: nunca desligou o modo apertando de novo (%d)"):format(SIM.hModeOff - off0), SIM.hModeOff == off0)
+    check(("modo H: ligado %.0f%% do tempo com missao (max ~57%%)"):format(onTime / math.max(total, 1) * 100), onTime / math.max(total, 1) >= 0.45)
+    char:SetAttribute("HMode", false)
+    CONFIG.Buff.Enabled = false -- os testes seguintes nao precisam do modo
+end
+
 CONFIG.Quest.OnlyQuestMobs = false
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
 CONFIG.Native.Enabled = false

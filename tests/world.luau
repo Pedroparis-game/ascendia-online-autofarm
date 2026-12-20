@@ -604,6 +604,29 @@ WORLD.insideWall = function(p, pad)
     return false
 end
 
+-- Modo forte na tecla H (inventado para o teste): a tecla LIGA e DESLIGA; ligado 20 s, depois 15 s de recarga.
+-- O estado aparece no atributo "HMode" do personagem (nome que o hub nao conhece: tem que aprender).
+SIM.hModeOn, SIM.hModeOff, SIM.hPresses, SIM.hModeReadyAt = 0, 0, 0, 0
+SIM.onKey = function(down, name)
+    if not down or name ~= "H" then return end
+    SIM.hPresses += 1
+    if char:GetAttribute("HMode") then
+        char:SetAttribute("HMode", false) -- apertar de novo DESLIGA (o que o hub nao pode fazer)
+        SIM.hModeOff += 1
+        return
+    end
+    if SIM.time < SIM.hModeReadyAt then return end
+    char:SetAttribute("HMode", true)
+    SIM.hModeOn += 1
+    local myOn = SIM.hModeOn
+    task.delay(20, function()
+        if SIM.hModeOn == myOn and char:GetAttribute("HMode") then
+            char:SetAttribute("HMode", false)
+            SIM.hModeReadyAt = SIM.time + 15
+        end
+    end)
+end
+
 local function runSim(seconds)
     local dt = 1 / 30
     local stop = SIM.time + seconds
