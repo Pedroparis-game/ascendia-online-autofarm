@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v14 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v15 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 14,
+    Version = 15,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -53,6 +53,7 @@ local DEFAULT_CONFIG = {
         AutoBestWeapon = true,      -- troca sozinho para a melhor arma do inventario assim que ela aparece
         WeaponMeleeOnly = true,     -- melhor arma so entre as corpo a corpo (espadas); desligado inclui as de tiro
         WeaponPriority = {},        -- nomes em ordem de preferencia (opcional; vence o calculo automatico)
+        ExploreWhenLost = true, -- mob da quest sumido (nem visto, nem ponto de spawn): voa pelo alto em espiral procurando
         FarmOthersWhenNoQuestMob = false, -- sem mob da quest por perto, bate no que tiver (so vale com Quest.OnlyQuestMobs desligado)
         QuestSearchDistance = 1500, -- ate onde procura o mob da quest
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
@@ -81,7 +82,7 @@ local DEFAULT_CONFIG = {
         KillsPerCycle = 0,            -- 0 = so pela GUI; >0 = entrega apos N abates se a GUI nao mostrar progresso
         BoardCooldown = 20,           -- s minimos entre duas visitas ao quadro
         MaxActive = 3,                -- quests ao mesmo tempo (informado pelo usuario: o jogo deixa ate 3)
-        Choose = "XpPerKill",         -- XpPerKill | MostXp | Fastest | Nearest
+        Choose = "MostXp",            -- MostXp (padrao: XP acima de tudo) | XpPerKill | Fastest | Nearest
         TurnInEvery = { mean = 180, sd = 40, min = 90, max = 300 },
         CollectChests = true, -- abre os baus de recompensa das quests (o jogo so entrega fora de combate)
         ChestWait = 30,       -- s esperando o bau aparecer depois de sair da luta
@@ -91,13 +92,13 @@ local DEFAULT_CONFIG = {
         OnlyQuestMobs = true, -- com quest ligada, so bate nos mobs que as quests ativas pedem
         FarmWhenNoQuest = false, -- sem nenhuma quest ativa (ex.: quadro sem S/A/B), farma qualquer mob enquanto espera
         MinRank = "B",        -- so pega quests deste rank para cima (ordem S > A > B > C > D > E > F)
-        RankFirst = true,     -- ordena pelo rank antes do criterio "Melhor quest"
+        RankFirst = false,    -- true: ordena pelo rank antes do criterio "Melhor quest" (padrao: XP primeiro)
         AllowLowerRanks = false, -- sem quest do rank minimo disponivel, aceita as de rank menor
         FinishAllFirst = true, -- termina TODAS as quests pegas antes de voltar ao quadro (entregar e pegar mais)
         StallMinutes = 5,      -- min sem progresso em nenhuma quest aberta -> entrega/pega mesmo assim (0 = nunca)
         BossPriority = true,   -- quest de boss/miniboss disponivel (e o boss vivo) vem antes de tudo
         BossMakeRoom = true,   -- vagas cheias: abandona a quest aberta com menos progresso para pegar a de boss
-        BossOnlyWhenUp = true, -- so pega a quest de boss com o boss vivo ou o timer de respawn vencido
+        BossOnlyWhenUp = false, -- true: so pega a quest de boss com o boss vivo visto (vivo/timer); false: pega e vai ate ele
     },
     Floor = {
         AutoEnabled = false,
@@ -126,6 +127,7 @@ local DEFAULT_CONFIG = {
         Noclip = true,     -- atravessa paredes enquanto o farm/voo esta ligado (colisao desligada antes da fisica)
         TpStep = 40,       -- modo Teleporte: st por salto (0 = vai direto, instantaneo)
         TpDelay = 0.15,    -- modo Teleporte: s entre saltos
+        HighRoute = true,  -- viagem longa com barreira no caminho: ja sai pelo alto (sobe, atravessa, desce)
     },
     Human = {
         MicroPause = { chance = 0.07, mean = 1.6, sd = 0.7, min = 0.5, max = 4 },
@@ -477,6 +479,9 @@ function QuestMachine.rankOffers(offers, criterion, dist, rankFirst)
         end
         local sa, sb = score(a), score(b)
         if sa ~= sb then return sa > sb end
+        -- empate (ex.: XP da oferta desconhecido): rank maior primeiro
+        local ra, rb = QuestMachine.rankValue(a.tier), QuestMachine.rankValue(b.tier)
+        if ra ~= rb then return ra > rb end
         return (a.xp or 0) / math.max(a.kills or 10, 1) > (b.xp or 0) / math.max(b.kills or 10, 1)
     end)
     return list
@@ -726,6 +731,11 @@ local function loadProfile(name)
     if data.Version == 11 then data.Version = 12 end -- v11 -> v12: so campos novos (terminar todas, boss)
     if data.Version == 12 then data.Version = 13 end -- v12 -> v13: so campos novos (melhor arma)
     if data.Version == 13 then data.Version = 14 end -- v13 -> v14: sem campos novos (rota por cima de barreiras)
+    if data.Version == 14 then
+        -- v14 -> v15: pedido do usuario: XP acima de tudo e quest de boss mesmo sem ver o boss vivo
+        if type(data.Quest) == "table" then data.Quest.Choose, data.Quest.RankFirst, data.Quest.BossOnlyWhenUp = nil, nil, nil end
+        data.Version = 15
+    end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1533,19 +1543,55 @@ function Flow.overRoute(from, to, cruise)
     return { Vector3.new(from.X, y, from.Z), Vector3.new(to.X, y, to.Z) }
 end
 
+function Flow.rayParams()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local skip = { LocalPlayer.Character }
+    for _, n in ipairs({ "Alive", "Mobs", "Enemies", "NPCs" }) do
+        local f = workspace:FindFirstChild(n)
+        if f then table.insert(skip, f) end
+    end
+    params.FilterDescendantsInstances = skip
+    return params
+end
+
+-- Altura do chao em (x, z): raycast de cima para baixo. nil = sem raycast ou nada embaixo.
+function Flow.groundY(x, z, fromY)
+    if not RaycastParams then return nil end
+    local ok, y = pcall(function()
+        local hit = workspace:Raycast(Vector3.new(x, fromY + 1000, z), Vector3.new(0, -2500, 0), Flow.rayParams())
+        return hit and hit.Position.Y or nil
+    end)
+    return ok and y or nil
+end
+
+-- Viagem longa com algo no caminho: ja sai pelo alto (Move.HighRoute), sem esperar ficar preso.
+function Flow.highRoute(here, there, alive)
+    if not CONFIG.Move.HighRoute or (here - there).Magnitude < 100 then return false end
+    local top = Flow.obstacleTop(here, there)
+    if not top or top <= math.min(here.Y, there.Y) + 3 then return false end
+    State.highRoutes = (State.highRoutes or 0) + 1
+    State.status = ("Barreira no caminho: indo pelo alto (%.0f st)"):format(top + 12 - here.Y)
+    for _, wp in ipairs(Flow.overRoute(here, there, math.min(top + 12, here.Y + 800))) do
+        if not Flow.flyLeg(wp, alive, 25) then break end
+    end
+    return true
+end
+
+-- Ponto n da espiral de busca em volta de 'anchor' (aneis de 'step' st, 6 pontos por anel). Pura.
+function Flow.explorePoint(anchor, n, step)
+    local ring = math.floor((n - 1) / 6) + 1
+    local k = (n - 1) % 6
+    local a = math.rad(k * 60 + ring * 30)
+    return anchor + Vector3.new(math.cos(a), 0, math.sin(a)) * (ring * step)
+end
+
 -- Altura do topo do que esta entre 'from' e 'to' (raycast ignorando personagem e mobs). nil = nada no caminho
 -- ou raycast indisponivel. Amostra o topo ao longo de ate 200 st depois do ponto de batida.
 function Flow.obstacleTop(from, to)
     if not RaycastParams then return nil end
     local ok, top = pcall(function()
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        local skip = { LocalPlayer.Character }
-        for _, n in ipairs({ "Alive", "Mobs", "Enemies", "NPCs" }) do
-            local f = workspace:FindFirstChild(n)
-            if f then table.insert(skip, f) end
-        end
-        params.FilterDescendantsInstances = skip
+        local params = Flow.rayParams()
         local delta = to - from
         local hit = workspace:Raycast(from, delta, params)
         if not hit then return nil end
@@ -1579,6 +1625,8 @@ function Flow.flyLeg(p, alive, timeout)
 end
 
 local function flyTo(pos, within, alive)
+    local _, _, rs = getCharacter()
+    if rs and Flow.highRoute(rs.Position, pos, alive) and not alive() then return false end
     flySetGoal(pos)
     local t0 = os.clock()
     local _, _, r0 = getCharacter()
@@ -1662,6 +1710,9 @@ end
 
 local function approachMob(hum, root, mobRoot)
     if Fly.air() then
+        if Flow.highRoute(root.Position, mobRoot.Position + Vector3.new(0, 10, 0), farmAlive) and not mobRoot.Parent then
+            return false
+        end
         flySetFollow(mobRoot, root.Position)
         local t0 = os.clock()
         local limit = math.max(20, Flow.travelLimit((mobRoot.Position - root.Position).Magnitude, Fly.speed))
@@ -2498,6 +2549,8 @@ function Native.bossOffers()
         if ok and type(m) == "table" then models = m end
     end
     local out, seen, up = {}, {}, {}
+    local diag = { api = hour ~= nil and type(Q.MinibossOffers) == "function", seen = 0, down = 0 }
+    State.bossDiag = diag
     for boardId, board in pairs(Q.Boards) do
         local point = type(board) == "table" and (board.Floor or 1) == (Q.Floor or 1) and boardPoint(models[boardId])
         if point then
@@ -2518,7 +2571,9 @@ function Native.bossOffers()
                     and not active:FindFirstChild(id) and not (prev and prev.Value == epoch)
                     and (Native.backoff[id] or 0) <= os.clock() then
                     seen[id] = true
+                    diag.seen += 1
                     if up[obj.Mob] == nil then up[obj.Mob] = not q.BossOnlyWhenUp or Native.bossUp(obj.Mob) end
+                    if not up[obj.Mob] then diag.down += 1 end
                     if up[obj.Mob] then
                         table.insert(out, { id = id, board = boardId, point = point, mob = obj.Mob, boss = true,
                             kills = tonumber(obj.Count), xp = defXp(def), text = tostring(def.Name or id),
@@ -2636,6 +2691,12 @@ function Native.spawnPoints(mob)
         for _, v in ipairs(f:GetDescendants()) do
             if v:IsA("Vector3Value") then table.insert(list, v.Value) end
         end
+    end
+    -- boss: timers em ReplicatedStorage.BossSpawns (atributos MobType/Position, do script publico)
+    local timers = ReplicatedStorage:FindFirstChild("BossSpawns")
+    for _, t in ipairs(timers and timers:GetChildren() or {}) do
+        local p = t:GetAttribute("Position")
+        if t:GetAttribute("MobType") == mob and typeof(p) == "Vector3" then table.insert(list, p) end
     end
     return list
 end
@@ -2866,6 +2927,8 @@ local QUEST_HINT_WORDS = { "quest board", "next quest", "quadro de miss" }
 local ACCEPT_WORDS = { "accept", "aceitar", "start", "take", "begin" }
 local TURNIN_WORDS = { "claim", "complete", "turn in", "finish", "reward", "entregar", "resgatar", "concluir" }
 local PASS_WORDS = { "next", "continue", "ok", "proximo", "continuar" }
+-- aba de minibosses no topo do quadro (relato do usuario; texto exato nao medido)
+local BOSS_TAB_WORDS = { "miniboss", "mini boss", "mini-boss", "bosses", "chefes" }
 
 local function questHintVisible()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -2994,7 +3057,7 @@ local function mobDistance(name)
 end
 
 -- Escolhe e aperta a melhor oferta entre os botoes de aceitar novos. Retorna texto do botao ou nil.
-local function acceptBestOffer(before, used)
+local function acceptBestOffer(before, used, bossTab)
     local fresh = {}
     for _, b in ipairs(visibleButtons()) do
         if not before[b] and not used[b] and findAnyIn(buttonText(b), ACCEPT_WORDS) then table.insert(fresh, b) end
@@ -3009,7 +3072,8 @@ local function acceptBestOffer(before, used)
         table.insert(offers, o)
     end
     local q = CONFIG.Quest
-    offers = QuestMachine.filterRanks(offers, q.MinRank, q.AllowLowerRanks)
+    -- na aba de boss o rank nao filtra (como no sistema do jogo)
+    if not bossTab then offers = QuestMachine.filterRanks(offers, q.MinRank, q.AllowLowerRanks) end
     if #offers == 0 then
         State.rankStatus = ("Quadro so tem quests abaixo do rank %s"):format(q.MinRank)
         return nil
@@ -3242,6 +3306,7 @@ local function visitQuestBoard(mode, alive)
     for _, q in ipairs(State.questList or {}) do if q.cur >= q.max then claimable += 1 end end
     local maxActive = questMaxActive()
     local pressed, used, accepted = {}, {}, 0
+    State.bossTabDone = false
     -- botoes que ja estavam na tela antes de abrir o quadro (HUD): nunca sao apertados
     local baseline = {}
     for _, b in ipairs(visibleButtons()) do baseline[b] = true end
@@ -3252,6 +3317,18 @@ local function visitQuestBoard(mode, alive)
         triggerPrompt(prompt)
         task.wait(rng:NextNumber(0.9, 1.5))
         local progressed = false
+        -- quest de boss primeiro: abre a aba de minibosses (no topo do quadro) e aceita o que der
+        if CONFIG.Quest.BossPriority and active < maxActive and not State.bossTabDone then
+            local tab = pressNewButton(BOSS_TAB_WORDS, before)
+            if tab then
+                State.bossTabDone = true
+                table.insert(pressed, tab)
+                task.wait(rng:NextNumber(0.8, 1.3))
+                local t = acceptBestOffer(before, used, true)
+                if t then active += 1; accepted += 1; table.insert(pressed, t); progressed = true end
+                task.wait(rng:NextNumber(0.6, 1))
+            end
+        end
         for _ = 1, 6 do
             if not alive() then break end
             local t = pressNewButton(TURNIN_WORDS, before)
@@ -4005,12 +4082,33 @@ function Flow.farmStep()
         goNear(mem.pos, 10, farmAlive)
         if State.lastBlocked ~= b0 then Flow.markUnreachable(qm) end
         if State.mobMemory[qm] == mem then State.mobMemory[qm] = nil end -- chegou e nao achou: esquece
+    elseif action == "SEARCH" and why == "procurando o mob da quest" and CONFIG.Farm.ExploreWhenLost and Fly.air() then
+        Flow.explore(root, farmAlive)
     else
         collectNearbyLoot(farmAlive)
         flyStop()
         State.status = "Sem alvos por perto"
         waitWhile(rng:NextNumber(1.5, 3), farmAlive)
     end
+    if action == "FARM_QUEST" then State.exploreN, State.exploreAnchor = 0, nil end
+end
+
+-- Mob da quest nao visto e sem ponto de spawn: voa pelo alto (50 st sobre o chao) em espiral procurando.
+-- Os mobs perto aparecem no proximo passo (e o jogo carrega o mapa por onde o personagem passa).
+function Flow.explore(root, alive)
+    local step = 150
+    State.exploreAnchor = State.exploreAnchor or root.Position
+    State.exploreN = (State.exploreN or 0) + 1
+    local p = Flow.explorePoint(State.exploreAnchor, State.exploreN, step)
+    if (p - State.exploreAnchor).Magnitude > CONFIG.Farm.QuestSearchDistance then
+        State.exploreN = 1
+        p = Flow.explorePoint(State.exploreAnchor, 1, step)
+    end
+    local g = Flow.groundY(p.X, p.Z, root.Position.Y)
+    local goal = Vector3.new(p.X, (g or root.Position.Y) + 50, p.Z)
+    State.status = ("Procurando %s: explorando pelo alto (ponto %d)"):format(tostring((State.questMobs or {})[1] or "mob"), State.exploreN)
+    State.explored = (State.explored or 0) + 1
+    flyTo(goal, 8, alive)
 end
 
 local function farmLoop()
@@ -4632,7 +4730,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v14  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v15  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -5250,13 +5348,13 @@ local function runHub()
         sliderP(c, "Quests ao mesmo tempo", "Pega ate este numero por visita", "Quest.MaxActive", 1, 3, 1)
         dropdownP(c, "Rank minimo", "So pega deste rank para cima (S > A > B)", "Quest.MinRank",
             { "S", "A", "B", "C", "D", "E", "F" }, { "S", "A ou S", "B, A ou S", "C+", "D+", "E+", "Qualquer" })
-        toggleP(c, "Rank primeiro", "S antes de A antes de B; depois o criterio abaixo", "Quest.RankFirst")
+        toggleP(c, "Rank primeiro", "Desligado (padrao): mais XP primeiro", "Quest.RankFirst")
         toggleP(c, "Aceitar rank menor se faltar", "Desligado: sem S/A/B, so farma mobs", "Quest.AllowLowerRanks")
         toggleP(c, "Terminar todas antes de voltar", "So volta ao quadro com todas as quests pegas completas", "Quest.FinishAllFirst")
         sliderP(c, "Quest parada libera o quadro", "Min sem progresso em nenhuma quest. 0 = nunca", "Quest.StallMinutes", 0, 30, 1, " min")
         toggleP(c, "Prioridade: quest de boss", "Boss vivo e quest dele no quadro: pega antes de tudo", "Quest.BossPriority")
         toggleP(c, "Abrir vaga para o boss", "Vagas cheias: larga a quest aberta com menos progresso", "Quest.BossMakeRoom")
-        toggleP(c, "Boss so quando vivo", "Desligado: pega a quest do boss mesmo morto", "Quest.BossOnlyWhenUp")
+        toggleP(c, "Boss so quando vivo", "Desligado (padrao): pega a quest e vai ate o boss", "Quest.BossOnlyWhenUp")
         dropdownP(c, "Melhor quest", "Desempate dentro do rank", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
             { "Mais XP por abate", "Mais XP", "Menos abates", "Mob mais perto" })
         toggleP(c, "So mobs da missao", "Nunca bate em mob que as quests ativas nao pedem", "Quest.OnlyQuestMobs")
@@ -5268,7 +5366,8 @@ local function runHub()
         info(c, function()
             return ("Lido: %s\nUltima escolhida: %s\nRank: %s\nBoss: %s | largadas: %d%s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
                 State.lastOffer or "-", State.rankStatus or Native.rankReason() or "ok",
-                State.bossOffer or "nenhuma quest de boss com boss vivo", State.questsAbandoned or 0,
+                (State.bossOffer or "nenhuma quest de boss no quadro") .. (State.bossDiag and (" [miniboss do jogo: %s, ofertas %d, boss nao visto %d]"):format(
+                    State.bossDiag.api and "sim" or "NAO ACHADO", State.bossDiag.seen, State.bossDiag.down) or ""), State.questsAbandoned or 0,
                 State.questStalled and " | quests paradas" or "",
                 bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
         end)
@@ -5443,12 +5542,14 @@ local function runHub()
         dropdownP(c, "Como ir", "Voar e Teleporte atravessam paredes", "Farm.MoveMode", { "Fly", "Teleport", "Walk" },
             { "Voar", "Teleporte", "Andar" })
         toggleP(c, "Atravessar paredes (noclip)", "Colisao desligada enquanto farma", "Move.Noclip")
+        toggleP(c, "Ir pelo alto", "Barreira no caminho: sobe, atravessa por cima e desce", "Move.HighRoute")
+        toggleP(c, "Explorar voando", "Mob da quest sumido: procura em espiral pelo alto", "Farm.ExploreWhenLost")
         info(c, function()
             local own = State.netOwner == false and "SERVIDOR (noclip nao vale agora)" or (State.netOwner and "voce" or "?")
             local blocked = {}
             for k, t in pairs(State.unreachable) do if t > os.clock() then table.insert(blocked, k) end end
-            return ("Noclip: %s | fisica do personagem: %s\nPassagens por cima de barreira: %d%s"):format(
-                State.noclipOn and "ligado" or "desligado", own, State.overRoutes or 0,
+            return ("Noclip: %s | fisica do personagem: %s\nPassagens por cima de barreira: %d | pontos explorados: %d%s"):format(
+                State.noclipOn and "ligado" or "desligado", own, (State.overRoutes or 0) + (State.highRoutes or 0), State.explored or 0,
                 #blocked > 0 and ("\nMobs atras de barreira (pulados 3 min): " .. table.concat(blocked, ", ")) or "")
         end)
         sliderP(c, "Teleporte: tamanho do salto", "0 = direto (mais arriscado)", "Move.TpStep", 0, 200, 5, " st")
@@ -5915,7 +6016,7 @@ local function runHub()
         if pdata then connect(pdata.DescendantAdded, function() Native.weaponPoke = true end) end
         Native.weaponLoop()
     end)
-    notify("Ascendia Hub v14 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v15 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

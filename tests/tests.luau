@@ -10,6 +10,7 @@ local H = genv.__AscendiaHub
 check("script carrega e publica a API", H ~= nil)
 local T, CONFIG, State = H._test, H.Config, H.State
 local QM, AT = T.QuestMachine, T.AttackTune
+local DEFAULT_BOSS_UP = CONFIG.Quest.BossOnlyWhenUp
 
 -- 0) Funcoes puras novas da v5
 do
@@ -219,8 +220,8 @@ check(("quests entregues no mundo simulado: %d"):format(WORLD.completed), WORLD.
 -- o golpe do mundo acerta o mob mais perto; as vezes e um vizinho do alvo, que o hub nao conta como seu
 check("contador de abates do hub bate com o mundo (ate 2 de diferenca)", State.kills <= WORLD.kills and State.kills >= WORLD.kills - 2,
     State.kills .. " vs " .. WORLD.kills)
-check("primeira visita aceitou as 3 melhores (C, A, B) e nunca a pior (D)",
-    table.concat(WORLD.acceptLog, "", 1, math.min(3, #WORLD.acceptLog)) == "CAB", table.concat(WORLD.acceptLog, ","))
+check("primeira visita aceitou as 3 de mais XP (C 300, B 200, A 120) e nunca a pior (D)",
+    table.concat(WORLD.acceptLog, "", 1, math.min(3, #WORLD.acceptLog)) == "CBA", table.concat(WORLD.acceptLog, ","))
 local maxActiveSeen = State.maxActiveSeen or 0
 check("chegou a 3 quests ativas ao mesmo tempo", (SIM.maxActive or 0) == 3, tostring(SIM.maxActive))
 check("nunca tentou aceitar alem do limite do quadro", (SIM.acceptRefused or 0) == 0, tostring(SIM.acceptRefused))
@@ -366,8 +367,8 @@ check("ataque pelo sistema do jogo (WeaponController.Use)", State.attackUsed == 
 check("sacou a arma pelo jogo antes de bater", (SIM.nativeEquips or 0) >= 1)
 check(("acertos de cima pelo jogo: %d (erros %d)"):format(SIM.nativeHits, SIM.nativeMiss), SIM.nativeHits >= 30)
 check(("mobs mortos (jogo): %d"):format(WORLD.kills - k0), WORLD.kills - k0 >= 12)
-check("pegou as 3 melhores primeiro: Wolf, Splatter, Purge",
-    table.concat(WORLD.nativeTakeLog, ",", 1, math.min(3, #WORLD.nativeTakeLog)) == "WolfTrouble,SlimeSplatter,SlimePurge",
+check("XP acima de tudo: pegou Wolf (300), Purge (200), Splatter (120)",
+    table.concat(WORLD.nativeTakeLog, ",", 1, math.min(3, #WORLD.nativeTakeLog)) == "WolfTrouble,SlimePurge,SlimeSplatter",
     table.concat(WORLD.nativeTakeLog, ","))
 local badTake = false
 for _, id in ipairs(WORLD.nativeTakeLog) do if id == "EliteHunt" or id == "GatherHerbs" then badTake = true end end
@@ -787,10 +788,17 @@ do
     local dmg0 = SIM.dmgPerHit
     SIM.dmgPerHit = 2
     SIM.trace = {}
-    for _ = 1, 30 do
+    for _ = 1, 45 do
         runSim(1)
         table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s"):format(SIM.time, tostring(State.action), State.status, tostring(State.questText)))
         if WORLD.nativeActiveCount() == 3 then break end
+        if WORLD.nativeActiveCount() < 3 and SIM.time % 8 < 1 then
+            -- uma completou rapido e ja foi pega nesta janela: libera de novo para encher as 3 vagas
+            for _, v in ipairs(nativeActive.Parent:FindFirstChild("Taken"):GetChildren()) do
+                if v.Name ~= "BossHunt" then v:Destroy() end
+            end
+            State.boardFull, State.nextBoardVisit = false, 0
+        end
     end
     runSim(5)
     if WORLD.nativeActiveCount() ~= 3 then for _, l in ipairs(SIM.trace) do realPrint("  trace14a: " .. l) end end
@@ -913,10 +921,10 @@ do
     -- 1) penhasco visivel (o raycast acha o topo em y=120)
     SIM.walls = { { min = Vector3.new(150, -10, -400), max = Vector3.new(160, 120, 400) } }
     root.CFrame = CFrame.new(100, 5, 0); SIM.lastFree = nil
-    local or0, push0 = State.overRoutes or 0, SIM.wallPushes or 0
+    local hr0, push0 = State.highRoutes or 0, SIM.wallPushes or 0
     local ok1, t1 = travel(Vector3.new(240, 5, 0), 90)
-    check(("barreira: passou por cima do penhasco em %.0f s (empurroes do servidor: %d)"):format(t1, (SIM.wallPushes or 0) - push0),
-        ok1 and root.Position.X > 230 and (State.overRoutes or 0) > or0, ("pos=%.0f,%.0f status=%s"):format(root.Position.X, root.Position.Y, State.status))
+    check(("barreira: ja saiu pelo alto e passou o penhasco em %.0f s sem bater nele (empurroes: %d)"):format(t1, (SIM.wallPushes or 0) - push0),
+        ok1 and root.Position.X > 230 and (State.highRoutes or 0) > hr0 and (SIM.wallPushes or 0) == push0 and t1 < 9, ("pos=%.0f,%.0f status=%s"):format(root.Position.X, root.Position.Y, State.status))
     -- 2) barreira invisivel ao raycast: sobe as cegas cada vez mais alto ate passar
     SIM.walls = { { min = Vector3.new(150, -10, -400), max = Vector3.new(160, 90, 400), invisible = true } }
     root.CFrame = CFrame.new(100, 5, 0); SIM.lastFree = nil
@@ -933,6 +941,61 @@ do
     check("barreira: mob atras dela fica de lado por um tempo", FL.reachable("Yeti") == false and FL.reachable("Slime") == true)
     State.unreachable.Yeti = nil
     SIM.walls = {}
+    root.CFrame = CFrame.new(0, 5, 0)
+    runSim(1)
+end
+
+-- 17) v15: XP acima de tudo, boss sem precisar ver vivo, explorar pelo alto
+do
+    local ro = QM.rankOffers({ { tier = "B", xp = 500, kills = 9 }, { tier = "S", xp = 200, kills = 1 } }, "MostXp", nil, false)
+    check("XP: a de mais XP vem antes ate de rank maior", ro[1].xp == 500)
+    local ro2 = QM.rankOffers({ { tier = "B", kills = 2 }, { tier = "S", kills = 9 } }, "MostXp", nil, false)
+    check("XP desconhecido: desempata pelo rank", ro2[1].tier == "S")
+    check("XP e o padrao (Melhor quest = MostXp, sem rank primeiro)", CONFIG.Quest.Choose == "MostXp" and CONFIG.Quest.RankFirst == false)
+    local FL = T.Flow
+    local a = Vector3.new(0, 0, 0)
+    local p1, p7 = FL.explorePoint(a, 1, 150), FL.explorePoint(a, 7, 150)
+    check("explorar: espiral cresce de 150 em 150 st", math.abs(p1.Magnitude - 150) < 0.01 and math.abs(p7.Magnitude - 300) < 0.01)
+
+    -- boss sem timer nem modelo vivo: com o padrao novo pega a quest mesmo assim
+    CONFIG.Quest.BossOnlyWhenUp = DEFAULT_BOSS_UP
+    SIM.bossOffer = true
+    local tk = nativeActive.Parent:FindFirstChild("Taken"):FindFirstChild("BossHunt")
+    if tk then tk:Destroy() end -- ja pega nesta hora no teste 14
+    local offers = T.Native.bossOffers()
+    check(("boss: sem ver o boss vivo, a oferta entra (%d)"):format(#offers), #offers == 1 and offers[1].id == "BossHunt",
+        State.bossDiag and ("vistas %d, mortas %d"):format(State.bossDiag.seen, State.bossDiag.down))
+    SIM.bossOffer = false
+    -- ponto do boss pelo timer do jogo (BossSpawns.Position)
+    local spawns = RS:FindFirstChild("BossSpawns")
+    local tm = Instance.new("Folder"); tm:SetAttribute("MobType", "Bramble"); tm:SetAttribute("Position", Vector3.new(300, 3, -200)); tm.Parent = spawns
+    local pts = T.Native.spawnPoints("Bramble")
+    check("boss: sabe onde ele nasce pelo timer", #pts >= 1 and pts[#pts] == Vector3.new(300, 3, -200))
+    tm:Destroy()
+
+    -- quest de um mob que ninguem viu (Ghost): voa pelo alto em espiral procurando
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    local g = Instance.new("IntValue"); g.Name = "GhostHunt"; g.Value = 0; g.Parent = nativeActive
+    SIM.noOffers = true
+    State.boardFull, State.boardFullAt = true, os.clock()
+    root.CFrame = CFrame.new(0, 5, 0)
+    local ex0 = State.explored or 0
+    local start = root.Position
+    hum.Health = 100
+    T.setFarming(true)
+    local maxY, far = 0, 0
+    for _ = 1, 60 do
+        runSim(0.5)
+        maxY = math.max(maxY, root.Position.Y)
+        far = math.max(far, (root.Position - start).Magnitude)
+    end
+    T.setFarming(false)
+    runSim(1)
+    check(("explorar: sem achar o Ghost, explorou %d pontos, ate %.0f st longe e %.0f st de altura"):format(
+        (State.explored or 0) - ex0, far, maxY), (State.explored or 0) - ex0 >= 2 and far >= 140 and maxY >= 40, State.status)
+    g:Destroy()
+    SIM.noOffers = false
+    State.boardFull = false
     root.CFrame = CFrame.new(0, 5, 0)
     runSim(1)
 end

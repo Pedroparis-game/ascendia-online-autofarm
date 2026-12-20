@@ -365,6 +365,7 @@ local Defs = {
     SlimeChores = { Name = "Slime Chores", Objective = { Kind = "Defeat", Mob = "Slime", Count = 5 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 100 } },
     EliteHunt = { Name = "Elite Hunt", Objective = { Kind = "Defeat", Mob = "Slime", Count = 1 }, Tier = "S", LevelRequirement = 50, Rewards = { XP = 9999 } },
     GatherHerbs = { Name = "Gather Herbs", Objective = { Kind = "Collect", Item = "Herb", Count = 1 }, Tier = "S", LevelRequirement = 1, Rewards = { XP = 9999 } },
+    GhostHunt = { Name = "Ghost Hunt", Objective = { Kind = "Defeat", Mob = "Ghost", Count = 1 }, Tier = "B", LevelRequirement = 1, Rewards = { XP = 500 } },
     -- quest de miniboss (so aparece em MinibossOffers da hora; nivel alto, que o jogo ignora para boss)
     BossHunt = { Name = "Bramble Hunt", Miniboss = true, Objective = { Kind = "Defeat", Mob = "Bramble", Count = 1 }, Tier = "A", LevelRequirement = 40, Rewards = { XP = 800 } },
 }

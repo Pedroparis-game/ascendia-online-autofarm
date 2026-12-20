@@ -1,4 +1,4 @@
-# Ascendia Hub v14 (Ascendia Online, Roblox)
+# Ascendia Hub v15 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,27 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v15 (XP acima de tudo, bosses e chegar nos inimigos)
+
+- **XP acima de tudo.** A "melhor quest" agora é a que dá **mais XP**. O rank só desempata, por exemplo quando o XP da oferta não aparece. A quest de boss continua vindo antes de todas. O rank mínimo continua valendo (B por padrão). Perfis antigos são migrados para esse jeito.
+  - Atenção: no sistema do jogo, o XP de cada quest é lido da definição dela por chaves com "xp"/"exp". O nome real desse campo **não foi medido**. Se ele não existir, a ordem cai no rank.
+- **Quest de boss:**
+  - **Pega mesmo sem ver o boss vivo** e depois vai até ele. Antes, ele só pegava com o boss já visto vivo ou com o timer de respawn vencido, e por isso podia nunca pegar.
+  - O lugar do boss vem dos pontos de spawn do jogo (`QuestAreas`) e dos timers em `BossSpawns` (`Position`).
+  - **No quadro pela tela**, ele aperta a aba de minibosses no topo antes de aceitar (textos "Miniboss", "Mini boss", "Bosses"; o texto exato **não foi medido**).
+  - O cartão Quest mostra se o jogo tem a lista de minibosses (`MinibossOffers`), quantas ofertas de boss viu e quantas ficaram de fora.
+- **Chegar nos inimigos:**
+  - **Vai pelo alto já de saída.** Em viagem de mais de 100 st, se o raycast vê algo no caminho, ele sobe acima do topo, atravessa e desce, sem esperar ficar preso. Isso vale também para chegar no mob.
+  - **Explora voando.** Quando o mob da quest não foi visto e não tem ponto de spawn, o hub voa a 50 st do chão, em espiral de 150 em 150 st, procurando, até a distância de busca. Antes, ele ficava parado esperando.
+
+Simulação: **189 de 189 testes passaram em 10 execuções seguidas**:
+- ordem por XP: Wolf (300), Purge (200), Splatter (120);
+- oferta de boss entra sem ver o boss;
+- o penhasco é passado pelo alto em menos de 9 s, sem bater nele;
+- a busca pelo "Ghost" percorreu 11 pontos, até 295 st longe, a 50 st de altura.
+
+**Não testado no jogo.**
 
 ## Novidades da v14 (preso em paredão)
 
