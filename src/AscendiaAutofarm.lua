@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v3 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v4 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -15,14 +15,14 @@
     NAO CONFIRMADO: todos os remotes, pastas do Workspace, layout da GUI, teclas de
     skill, tabela de quests, validacao do servidor. Ver README.
 
-    Teclas: F6 farm | End descarrega | RightControl esconde a janela.
+    Teclas padrao: F6 farm | RightControl minimiza | Delete panico | End descarrega (mude na aba Config).
 ]]
 
 ------------------------------------------------------------------------------------------------
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 3,
+    Version = 4,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -41,6 +41,10 @@ local DEFAULT_CONFIG = {
         FlyDistance = 4,   -- distancia do mob enquanto bate
         FlyHeight = 0,     -- altura relativa ao mob
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
+        TargetPriority = "Nearest", -- "Nearest" (mais perto) | "LowestHP" (menos vida)
+        AutoEquip = true,           -- equipa a arma sozinho (Tool da mochila ou botao Unsheathe/Equip)
+        FarmOthersWhenNoQuestMob = true, -- sem mob da quest por perto, bate no que tiver
+        QuestSearchDistance = 1500, -- ate onde procura o mob da quest
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
     },
     Skills = {
@@ -59,7 +63,8 @@ local DEFAULT_CONFIG = {
         Enabled = true,
         AutoBoard = true, -- acha o quadro de quests sozinho (prompt com "quest" / setas douradas) e clica nos botoes
         NpcPath = nil, NpcPos = nil, -- aprendido em "Gravar NPC de quest"
-        KillsPerCycle = 0,            -- 0 = usa so o tempo abaixo
+        KillsPerCycle = 0,            -- 0 = so pela GUI; >0 = entrega apos N abates se a GUI nao mostrar progresso
+        BoardCooldown = 20,           -- s minimos entre duas visitas ao quadro
         TurnInEvery = { mean = 180, sd = 40, min = 90, max = 300 },
     },
     Floor = {
@@ -98,7 +103,9 @@ local DEFAULT_CONFIG = {
         PlayerNearPause = 0,
         RemoteBudgetPerSec = 5,
     },
-    Keys = { Toggle = "F6", Unload = "End", HideUI = "RightControl" },
+    Keys = { Toggle = "F6", Minimize = "RightControl", Panic = "Delete", Unload = "End" },
+    UI = { Scale = 1, Accent = "Roxo", StartMinimized = false, Notifications = true },
+    Profile = "default",
     Bindings = {},
 }
 
@@ -195,6 +202,7 @@ local function notify(msg)
     print("[Ascendia Hub] " .. msg)
     table.insert(State.log, 1, os.date("%H:%M:%S") .. " " .. msg)
     if #State.log > 6 then table.remove(State.log) end
+    if State.toasts == false then return end
     pcall(function()
         StarterGui:SetCore("SendNotification", { Title = "Ascendia Hub", Text = msg, Duration = 4 })
     end)
@@ -281,6 +289,45 @@ local function parseProgress(text)
     return a, b
 end
 
+-- Maquina de estados do farm (pura: so decide; quem executa e o farmLoop).
+-- o = observacoes do mundo; retorna acao, motivo.
+local QuestMachine = {}
+function QuestMachine.decide(o)
+    if o.lowHealth then return "REST", "vida baixa" end
+    if o.playerNear then return "WAIT", "jogador por perto" end
+    if o.breakDue then return "BREAK", "pausa humana" end
+    local complete = o.progress ~= nil and o.progress.cur >= o.progress.max
+    if o.questEnabled then
+        if complete and o.boardReady then return "TURN_IN", "quest completa" end
+        if not o.progress and (o.hintNewQuest or not o.hasQuest) and o.boardReady then
+            return "GET_QUEST", "sem quest ativa"
+        end
+        if o.questMob and not complete then
+            if o.questMobVisible then return "FARM_QUEST", "mob da quest a vista" end
+            if o.questMobRemembered then return "SEEK_QUEST", "indo onde o mob da quest apareceu" end
+        end
+    end
+    if o.anyMobVisible and (not o.questEnabled or o.farmOthers or not o.questMob or complete) then
+        return "FARM_ANY", "mob mais proximo"
+    end
+    return "SEARCH", "sem alvos por perto"
+end
+
+-- Escolhe o alvo numa lista {d=distancia, hp=vida}. Pura.
+function QuestMachine.pick(list, priority)
+    local best
+    for _, e in ipairs(list) do
+        if not best then
+            best = e
+        elseif priority == "LowestHP" then
+            if e.hp < best.hp or (e.hp == best.hp and e.d < best.d) then best = e end
+        elseif e.d < best.d then
+            best = e
+        end
+    end
+    return best
+end
+
 local function findAnyIn(text, list)
     local lower = string.lower(text)
     for _, pat in ipairs(list) do
@@ -293,37 +340,98 @@ end
 -- Config persistente
 ------------------------------------------------------------------------------------------------
 local CONFIG = deepCopy(DEFAULT_CONFIG)
-local CONFIG_DIR, CONFIG_FILE = "AscendiaHub", "AscendiaHub/config.json"
+local CONFIG_DIR = "AscendiaHub"
+local PROFILE_DIR = CONFIG_DIR .. "/profiles"
+local LAST_FILE = CONFIG_DIR .. "/last_profile.txt"
 local canSave = type(writefile) == "function" and type(readfile) == "function"
 local configDirty = false
 
 local function markDirty() configDirty = true end
 
-local function loadConfig()
-    if not canSave or type(isfile) ~= "function" or not isfile(CONFIG_FILE) then return end
-    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
-    if ok and type(data) == "table" and data.Version == DEFAULT_CONFIG.Version then
-        deepMerge(CONFIG, data)
-        CONFIG.PlaceIds = deepCopy(DEFAULT_CONFIG.PlaceIds)
-    elseif ok then
-        warn("[Ascendia Hub] config.json de outra versao ignorado.")
+-- Nome de perfil seguro para arquivo.
+local function cleanProfileName(name)
+    local n = string.gsub(tostring(name or ""), "[^%w%-_ ]", "")
+    n = string.match(n, "^%s*(.-)%s*$")
+    if n == "" then n = "default" end
+    return string.sub(n, 1, 32)
+end
+
+local function profilePath(name) return PROFILE_DIR .. "/" .. cleanProfileName(name) .. ".json" end
+
+-- Volta CONFIG aos padroes SEM trocar as tabelas (a UI guarda referencias a CONFIG.Farm etc.).
+local function resetInPlace(dst, def)
+    for k in pairs(dst) do
+        if def[k] == nil then dst[k] = nil end
     end
+    for k, v in pairs(def) do
+        if type(v) == "table" and type(dst[k]) == "table" and not isArray(v) then
+            resetInPlace(dst[k], v)
+        else
+            dst[k] = deepCopy(v)
+        end
+    end
+end
+
+local function ensureDirs()
+    if type(isfolder) ~= "function" or type(makefolder) ~= "function" then return end
+    if not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+    if not isfolder(PROFILE_DIR) then makefolder(PROFILE_DIR) end
 end
 
 local function saveConfig()
     if not canSave then return false end
     local ok, err = pcall(function()
-        if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(CONFIG_DIR) then
-            makefolder(CONFIG_DIR)
-        end
-        writefile(CONFIG_FILE, HttpService:JSONEncode(CONFIG))
+        ensureDirs()
+        CONFIG.Profile = cleanProfileName(CONFIG.Profile)
+        writefile(profilePath(CONFIG.Profile), HttpService:JSONEncode(CONFIG))
+        writefile(LAST_FILE, CONFIG.Profile)
     end)
-    if not ok then warn("[Ascendia Hub] Falha ao salvar config: " .. tostring(err)) end
+    if not ok then warn("[Ascendia Hub] Falha ao salvar perfil: " .. tostring(err)) end
     configDirty = false
     return ok
 end
 
-loadConfig()
+-- Carrega um perfil por cima dos padroes. Retorna true, ou false e o motivo.
+local function loadProfile(name)
+    name = cleanProfileName(name)
+    if not canSave or type(isfile) ~= "function" then return false, "executor sem readfile/isfile" end
+    local path = profilePath(name)
+    if not isfile(path) then return false, "perfil nao existe" end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+    if not ok or type(data) ~= "table" then return false, "arquivo invalido" end
+    if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
+    resetInPlace(CONFIG, DEFAULT_CONFIG)
+    deepMerge(CONFIG, data)
+    CONFIG.PlaceIds = deepCopy(DEFAULT_CONFIG.PlaceIds)
+    CONFIG.Profile = name
+    configDirty = false
+    return true
+end
+
+local function listProfiles()
+    local names = {}
+    if type(listfiles) ~= "function" or type(isfolder) ~= "function" or not isfolder(PROFILE_DIR) then return names end
+    local ok, files = pcall(listfiles, PROFILE_DIR)
+    if not ok then return names end
+    for _, f in ipairs(files) do
+        local n = string.match(f, "([^/\\]+)%.json$")
+        if n then table.insert(names, n) end
+    end
+    table.sort(names)
+    return names
+end
+
+do -- carrega o ultimo perfil usado
+    local last = "default"
+    if canSave and type(isfile) == "function" and isfile(LAST_FILE) then
+        local ok, txt = pcall(readfile, LAST_FILE)
+        if ok and txt then last = txt end
+    end
+    local ok, why = loadProfile(last)
+    if not ok and why ~= "perfil nao existe" and why ~= "executor sem readfile/isfile" then
+        warn("[Ascendia Hub] Perfil '" .. last .. "' ignorado: " .. why)
+    end
+end
 
 ------------------------------------------------------------------------------------------------
 -- Codec: serializa argumentos de remote para JSON e reconstroi na hora de repetir
@@ -600,36 +708,6 @@ local function nearMob(pos)
         if model and (root.Position - pos).Magnitude < 12 then return true end
     end
     return false
-end
-
-local function findTargetWith(myPos, filter)
-    local best, bestD, second, secondD = nil, math.huge, nil, math.huge
-    for hum in pairs(humanoidSet) do
-        local model, h, root = asMob(hum, filter)
-        if model then
-            local d = (root.Position - myPos).Magnitude
-            if d <= CONFIG.Farm.MaxTargetDistance then
-                local entry = { model, h, root }
-                if d < bestD then
-                    second, secondD, best, bestD = best, bestD, entry, d
-                elseif d < secondD then
-                    second, secondD = entry, d
-                end
-            end
-        end
-    end
-    if second and secondD - bestD < 25 and rng:NextNumber() < 0.2 then best = second end
-    if best then return best[1], best[2], best[3] end
-    return nil
-end
-
--- Com quest ativa e sem filtro manual, prioriza o mob pedido na quest (lido da GUI).
-local function findTarget(myPos)
-    if CONFIG.Quest.Enabled and #CONFIG.Farm.TargetNames == 0 and State.questMob then
-        local model, h, root = findTargetWith(myPos, { State.questMob })
-        if model then return model, h, root end
-    end
-    return findTargetWith(myPos, true)
 end
 
 local function otherPlayerNear(myPos)
@@ -1585,7 +1663,6 @@ local function pressNewButton(words, before)
 end
 
 local function visitQuestBoard(mode, alive)
-    State.nextBoardVisit = os.clock() + 20
     local _, _, root = getCharacter()
     if not root then return false end
     State.status = (mode == "turnin") and "Indo entregar a quest" or "Indo pegar quest"
@@ -1627,55 +1704,6 @@ local function visitQuestBoard(mode, alive)
     return true
 end
 
-local function questTick(alive)
-    if not CONFIG.Quest.Enabled then return end
-    if os.clock() < State.nextQuestCheck then return end
-    State.nextQuestCheck = os.clock() + 3
-
-    -- Caminho 1: remotes gravados (mais confiavel quando existe)
-    if Remotes.has("QuestAccept") then
-        if not State.questAccepted then questAccept(alive); return end
-        local k = CONFIG.Quest.KillsPerCycle
-        if (k > 0 and State.killsSinceQuest >= k) or os.clock() >= State.nextTurnInAt then
-            questTurnIn(alive)
-            waitWhile(rng:NextNumber(0.8, 2), alive)
-            questAccept(alive)
-        end
-        return
-    end
-
-    -- Caminho 2: quadro de quests automatico, guiado pela GUI
-    if CONFIG.Quest.AutoBoard then
-        local prog = readQuestProgress()
-        if prog then
-            State.questText = ("%s (%d/%d)"):format(prog.mob or "?", prog.cur, prog.max)
-            if prog.mob then State.questMob = prog.mob end
-            if prog.cur >= prog.max and os.clock() >= State.nextBoardVisit then
-                visitQuestBoard("turnin", alive)
-            end
-            return
-        end
-        State.questText = nil
-        if (questHintVisible() or not State.questAccepted) and os.clock() >= State.nextBoardVisit then
-            visitQuestBoard("accept", alive)
-        end
-        return
-    end
-
-    -- Caminho 3: NPC gravado
-    if CONFIG.Quest.NpcPos then
-        if not State.questAccepted then questAccept(alive); return end
-        local k = CONFIG.Quest.KillsPerCycle
-        if (k > 0 and State.killsSinceQuest >= k) or os.clock() >= State.nextTurnInAt then
-            questTurnIn(alive)
-            waitWhile(rng:NextNumber(0.8, 2), alive)
-            questAccept(alive)
-        end
-        return
-    end
-    warnOnce("noquest", "Auto-quest sem dados: ligue 'Quadro automatico' ou grave QuestAccept/NPC.")
-end
-
 local function floorUp(alive)
     State.status = "Subindo de floor"
     if Remotes.has("FloorUp") then
@@ -1709,7 +1737,7 @@ end
 ------------------------------------------------------------------------------------------------
 -- Loop principal do farm
 ------------------------------------------------------------------------------------------------
-local function fightTarget(model, mobHum, mobRoot)
+local function fightTarget(model, mobHum, mobRoot, maxDist)
     State.status = "Indo ate " .. model.Name
     local t0 = os.clock()
     local damaged = false            -- tiramos vida deste mob?
@@ -1731,7 +1759,7 @@ local function fightTarget(model, mobHum, mobRoot)
         if os.clock() - t0 > CONFIG.Farm.TargetTimeout then return end
         if healthPercent(hum) < CONFIG.Safety.LowHealthPercent then return end
         local dist = (mobRoot.Position - root.Position).Magnitude
-        if dist > CONFIG.Farm.MaxTargetDistance then return end
+        if dist > (maxDist or CONFIG.Farm.MaxTargetDistance) + 20 then return end
         if dist > CONFIG.Farm.AttackRange then
             if not approachMob(hum, root, mobRoot) then return end
         else
@@ -1760,6 +1788,119 @@ local function fightTarget(model, mobHum, mobRoot)
     end
 end
 
+-- Varre os mobs uma vez: mais proximo de cada tipo, alvo geral e memoria de onde cada tipo apareceu.
+State.mobMemory = {} -- [nomeBase] = { pos = Vector3, t = os.clock() }
+local function scanMobs(myPos, questMob)
+    local general, quest = {}, {}
+    local questMax = CONFIG.Farm.QuestSearchDistance
+    for hum in pairs(humanoidSet) do
+        local model, h, root = asMob(hum, false)
+        if model then
+            local d = (root.Position - myPos).Magnitude
+            local base = baseName(model.Name)
+            State.mobMemory[base] = { pos = root.Position, t = os.clock() }
+            local entry = { model = model, hum = h, root = root, d = d, hp = h.Health }
+            if questMob and d <= questMax and nameMatches(model.Name, { questMob }) then table.insert(quest, entry) end
+            local manual = CONFIG.Farm.TargetNames
+            if d <= CONFIG.Farm.MaxTargetDistance and (#manual == 0 or nameMatches(model.Name, manual)) then
+                table.insert(general, entry)
+            end
+        end
+    end
+    local pr = CONFIG.Farm.TargetPriority
+    local generalPick = QuestMachine.pick(general, pr)
+    -- de vez em quando pega o segundo mais perto (evita padrao sempre-o-mais-perto)
+    if pr == "Nearest" and #general > 1 and rng:NextNumber() < 0.2 then
+        table.sort(general, function(a, b) return a.d < b.d end)
+        if general[2].d - general[1].d < 25 then generalPick = general[2] end
+    end
+    return { general = generalPick, quest = QuestMachine.pick(quest, pr) }
+end
+
+local function ensureWeapon(char, hum)
+    if not CONFIG.Farm.AutoEquip or os.clock() < (State.nextEquipCheck or 0) then return end
+    State.nextEquipCheck = os.clock() + 3
+    if char:FindFirstChildOfClass("Tool") then return end
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, t in ipairs(backpack:GetChildren()) do
+            if t:IsA("Tool") and (not CONFIG.Farm.WeaponName or t.Name == CONFIG.Farm.WeaponName) then
+                hum:EquipTool(t)
+                State.status = "Equipando " .. t.Name
+                task.wait(rng:NextNumber(0.3, 0.6))
+                return
+            end
+        end
+    end
+    -- Arma sem Tool: botao da tela (o video mostra "Sheathe" com a arma na mao; o texto do outro estado nao foi visto)
+    local btn = findGameButton({ "unsheathe", "equip", "draw", "desembainhar", "equipar", "sacar" }, true)
+    if btn then
+        State.status = "Equipando arma"
+        task.wait(rng:NextNumber(0.2, 0.5))
+        activateButton(btn)
+    end
+end
+
+-- A espera entre visitas (BoardCooldown) so vale depois de uma visita que FALHOU;
+-- depois de uma visita que deu certo, a proxima acao de quest pode vir logo.
+local function afterBoardVisit(ok)
+    State.nextBoardVisit = os.clock() + (ok and 2 or CONFIG.Quest.BoardCooldown)
+    State.nextQuestCheck = 0
+end
+
+local function doGetQuest(alive)
+    State.nextBoardVisit = os.clock() + CONFIG.Quest.BoardCooldown
+    local ok = false
+    if Remotes.has("QuestAccept") then
+        ok = questAccept(alive)
+    elseif CONFIG.Quest.AutoBoard then
+        ok = visitQuestBoard("accept", alive)
+    elseif CONFIG.Quest.NpcPos then
+        ok = questAccept(alive)
+    else
+        warnOnce("noquest", "Auto-quest sem dados: ligue 'Quadro automatico' ou grave QuestAccept/NPC.")
+    end
+    afterBoardVisit(ok)
+    return ok
+end
+
+local function doTurnIn(alive)
+    State.nextBoardVisit = os.clock() + CONFIG.Quest.BoardCooldown
+    local ok
+    if Remotes.has("QuestTurnIn") then
+        ok = questTurnIn(alive)
+    elseif CONFIG.Quest.AutoBoard then
+        ok = visitQuestBoard("turnin", alive) -- a mesma visita costuma aceitar a proxima quest
+    else
+        ok = questTurnIn(alive)
+    end
+    State.questAccepted = false
+    State.killsSinceQuest = 0
+    State.questProg = nil
+    if ok then State.questsDone = (State.questsDone or 0) + 1 end
+    afterBoardVisit(ok)
+    return ok
+end
+
+local function refreshQuestInfo()
+    if os.clock() < State.nextQuestCheck then return end
+    State.nextQuestCheck = os.clock() + 2
+    local prog = readQuestProgress()
+    local k = CONFIG.Quest.KillsPerCycle
+    if not prog and k > 0 and State.questAccepted then
+        prog = { cur = State.killsSinceQuest, max = k, mob = State.questMob } -- contagem propria
+    end
+    State.questProg = prog
+    if prog then
+        State.questAccepted = true
+        if prog.mob then State.questMob = prog.mob end
+        State.questText = ("%s %d/%d"):format(prog.mob or "?", prog.cur, prog.max)
+    else
+        State.questText = nil
+    end
+    State.questHint = questHintVisible()
+end
+
 local function farmLoop()
     scheduleBreak()
     while State.running do
@@ -1771,49 +1912,70 @@ local function farmLoop()
         if CONFIG.Move.AutoMount and State.mountedChar ~= char and Remotes.has("Mount") then
             if Remotes.fireWait("Mount", {}, 3, farmAlive) then State.mountedChar = char end
         end
+        ensureWeapon(char, hum)
+        floorTick(farmAlive)
+        if CONFIG.Quest.Enabled then refreshQuestInfo() end
 
-        if healthPercent(hum) < CONFIG.Safety.LowHealthPercent then
+        local qm = CONFIG.Quest.Enabled and State.questMob or nil
+        local scan = scanMobs(root.Position, qm)
+        local mem = qm and State.mobMemory[qm]
+        local action, why = QuestMachine.decide({
+            lowHealth = healthPercent(hum) < CONFIG.Safety.LowHealthPercent,
+            playerNear = otherPlayerNear(root.Position),
+            breakDue = os.clock() >= State.nextBreakAt,
+            questEnabled = CONFIG.Quest.Enabled,
+            progress = State.questProg,
+            questMob = qm,
+            hintNewQuest = State.questHint,
+            hasQuest = State.questAccepted,
+            boardReady = os.clock() >= State.nextBoardVisit,
+            questMobVisible = scan.quest ~= nil,
+            questMobRemembered = mem ~= nil and (mem.pos - root.Position).Magnitude > 15,
+            anyMobVisible = scan.general ~= nil,
+            farmOthers = CONFIG.Farm.FarmOthersWhenNoQuestMob,
+        })
+        State.action, State.actionWhy = action, why
+
+        if action == "REST" then
             State.status = "Vida baixa, esperando regenerar"
             flyStop()
             hum:MoveTo(root.Position)
             while farmAlive() and getCharacter() and healthPercent(hum) < CONFIG.Safety.ResumeHealthPercent do
                 task.wait(0.5)
             end
-            continue
-        end
-
-        if otherPlayerNear(root.Position) then
+        elseif action == "WAIT" then
             State.status = "Jogador por perto, pausado"
             flyStop()
-            task.wait(rng:NextNumber(2, 4))
-            continue
-        end
-
-        if os.clock() >= State.nextBreakAt then
+            waitWhile(rng:NextNumber(2, 4), farmAlive)
+        elseif action == "BREAK" then
             local h = CONFIG.Human
             local len = rng:NextNumber(h.BreakLengthMin, h.BreakLengthMax)
             State.status = ("Pausa humana (%ds)"):format(math.floor(len))
             flyStop()
             waitWhile(len, farmAlive)
             scheduleBreak()
-            continue
-        end
-
-        floorTick(farmAlive)
-        questTick(farmAlive)
-
-        local model, mobHum, mobRoot = findTarget(root.Position)
-        if model then
-            fightTarget(model, mobHum, mobRoot)
+        elseif action == "GET_QUEST" then
+            doGetQuest(farmAlive)
+        elseif action == "TURN_IN" then
+            doTurnIn(farmAlive)
+        elseif action == "FARM_QUEST" or action == "FARM_ANY" then
+            local t = (action == "FARM_QUEST") and scan.quest or scan.general
+            local maxDist = (action == "FARM_QUEST") and CONFIG.Farm.QuestSearchDistance or CONFIG.Farm.MaxTargetDistance
+            fightTarget(t.model, t.hum, t.root, maxDist)
             if farmAlive() then
                 waitWhile(rng:NextNumber(0.3, 0.8), farmAlive) -- tempo para o drop aparecer
                 collectNearbyLoot(farmAlive)
+                State.nextQuestCheck = 0 -- rele o progresso logo apos o abate
             end
             local mp = CONFIG.Human.MicroPause
             if rng:NextNumber() < mp.chance then
                 State.status = "Micro pausa"
                 waitWhile(humanDelay(mp), farmAlive)
             end
+        elseif action == "SEEK_QUEST" then
+            State.status = "Procurando " .. qm
+            goNear(mem.pos, 10, farmAlive)
+            if State.mobMemory[qm] == mem then State.mobMemory[qm] = nil end -- chegou e nao achou: esquece
         else
             collectNearbyLoot(farmAlive)
             flyStop()
@@ -2263,655 +2425,1130 @@ local function scanAll()
     notify("Escaneado: veja o console (F9).")
 end
 
-------------------------------------------------------------------------------------------------
--- Interface
-------------------------------------------------------------------------------------------------
-local function guiParent()
-    if type(gethui) == "function" then
-        local ok, h = pcall(gethui)
-        if ok and h then return h end
-    end
-    local ok, core = pcall(function() return game:GetService("CoreGui") end)
-    if ok and core then
-        local okW = pcall(function() local f = Instance.new("Folder"); f.Parent = core; f:Destroy() end)
-        if okW then return core end
-    end
-    return LocalPlayer:WaitForChild("PlayerGui")
-end
-
-gui = Instance.new("ScreenGui")
-gui.Name = tostring(rng:NextInteger(100000, 999999))
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = guiParent()
-espFolder = Instance.new("Folder")
-espFolder.Name = "e"
-espFolder.Parent = gui
-
-local COLORS = {
-    bg = Color3.fromRGB(22, 22, 28), panel = Color3.fromRGB(32, 32, 40), item = Color3.fromRGB(44, 44, 56),
-    text = Color3.fromRGB(232, 232, 238), dim = Color3.fromRGB(160, 160, 175),
-    on = Color3.fromRGB(46, 140, 80), off = Color3.fromRGB(70, 70, 85), act = Color3.fromRGB(60, 90, 160),
-    danger = Color3.fromRGB(150, 50, 50),
-}
-
-local function corner(inst, r) Instance.new("UICorner", inst).CornerRadius = UDim.new(0, r or 6) end
-
-local window = Instance.new("Frame")
-window.Size = UDim2.fromOffset(430, 460)
-window.Position = UDim2.new(0, 20, 0.5, -230)
-window.BackgroundColor3 = COLORS.bg
-window.BorderSizePixel = 0
-window.Active = true
-window.Draggable = true
-window.Parent = gui
-corner(window, 8)
-
-local header = Instance.new("TextLabel")
-header.BackgroundTransparency = 1
-header.Position = UDim2.fromOffset(12, 4)
-header.Size = UDim2.new(1, -24, 0, 22)
-header.Font = Enum.Font.GothamBold
-header.TextSize = 14
-header.TextColor3 = COLORS.text
-header.TextXAlignment = Enum.TextXAlignment.Left
-header.Text = "Ascendia Hub v3   F6 farm | End sair | RCtrl esconder"
-header.Parent = window
-
-local statusBar = Instance.new("TextLabel")
-statusBar.BackgroundTransparency = 1
-statusBar.Position = UDim2.fromOffset(12, 26)
-statusBar.Size = UDim2.new(1, -24, 0, 18)
-statusBar.Font = Enum.Font.Gotham
-statusBar.TextSize = 12
-statusBar.TextColor3 = COLORS.dim
-statusBar.TextXAlignment = Enum.TextXAlignment.Left
-statusBar.TextTruncate = Enum.TextTruncate.AtEnd
-statusBar.Parent = window
-
-local sidebar = Instance.new("Frame")
-sidebar.Position = UDim2.fromOffset(8, 48)
-sidebar.Size = UDim2.new(0, 86, 1, -56)
-sidebar.BackgroundTransparency = 1
-sidebar.Parent = window
-Instance.new("UIListLayout", sidebar).Padding = UDim.new(0, 4)
-
-local content = Instance.new("Frame")
-content.Position = UDim2.fromOffset(100, 48)
-content.Size = UDim2.new(1, -108, 1, -56)
-content.BackgroundColor3 = COLORS.panel
-content.BorderSizePixel = 0
-content.Parent = window
-corner(content)
-
-local tabs, tabButtons = {}, {}
-local updaters = {}
-
-local function selectTab(name)
-    for n, page in pairs(tabs) do
-        page.Visible = (n == name)
-        tabButtons[n].BackgroundColor3 = (n == name) and COLORS.act or COLORS.item
-    end
-end
-
-local function newTab(name)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, 0, 0, 28)
-    b.BackgroundColor3 = COLORS.item
-    b.BorderSizePixel = 0
-    b.Font = Enum.Font.GothamMedium
-    b.TextSize = 12
-    b.TextColor3 = COLORS.text
-    b.Text = name
-    b.Parent = sidebar
-    corner(b)
-    local page = Instance.new("ScrollingFrame")
-    page.Size = UDim2.new(1, -8, 1, -8)
-    page.Position = UDim2.fromOffset(4, 4)
-    page.BackgroundTransparency = 1
-    page.BorderSizePixel = 0
-    page.ScrollBarThickness = 4
-    page.CanvasSize = UDim2.new()
-    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    page.Visible = false
-    page.Parent = content
-    local layout = Instance.new("UIListLayout", page)
-    layout.Padding = UDim.new(0, 4)
-    layout.SortOrder = Enum.SortOrder.LayoutOrder
-    tabs[name], tabButtons[name] = page, b
-    connect(b.MouseButton1Click, function() selectTab(name) end)
-    return page
-end
-
-local order = 0
-local function nextOrder() order += 1; return order end
-
-local function uiLabel(page, text, dynamic)
-    local l = Instance.new("TextLabel")
-    l.BackgroundTransparency = 1
-    l.Size = UDim2.new(1, -6, 0, 0)
-    l.AutomaticSize = Enum.AutomaticSize.Y
-    l.Font = Enum.Font.Gotham
-    l.TextSize = 12
-    l.TextColor3 = COLORS.dim
-    l.TextXAlignment = Enum.TextXAlignment.Left
-    l.TextWrapped = true
-    l.Text = text
-    l.LayoutOrder = nextOrder()
-    l.Parent = page
-    if dynamic then table.insert(updaters, function() l.Text = dynamic() end) end
-    return l
-end
-
-local function uiSection(page, text)
-    local l = uiLabel(page, text)
-    l.Font = Enum.Font.GothamBold
-    l.TextColor3 = COLORS.text
-    return l
-end
-
-local function uiButton(page, text, fn, color)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, -6, 0, 26)
-    b.BackgroundColor3 = color or COLORS.item
-    b.BorderSizePixel = 0
-    b.Font = Enum.Font.GothamMedium
-    b.TextSize = 12
-    b.TextColor3 = COLORS.text
-    b.Text = text
-    b.LayoutOrder = nextOrder()
-    b.Parent = page
-    corner(b)
-    connect(b.MouseButton1Click, function() task.spawn(fn) end)
-    return b
-end
-
-local function uiToggle(page, text, get, set)
-    local b = uiButton(page, "", function()
-        set(not get())
-        markDirty()
-    end)
-    table.insert(updaters, function()
-        local on = get()
-        b.Text = (on and "[ON]  " or "[OFF] ") .. text
-        b.BackgroundColor3 = on and COLORS.on or COLORS.off
-    end)
-    return b
-end
-
-local function uiInput(page, text, get, set)
-    local holder = Instance.new("Frame")
-    holder.Size = UDim2.new(1, -6, 0, 26)
-    holder.BackgroundTransparency = 1
-    holder.LayoutOrder = nextOrder()
-    holder.Parent = page
-    local l = Instance.new("TextLabel")
-    l.BackgroundTransparency = 1
-    l.Size = UDim2.new(0.45, 0, 1, 0)
-    l.Font = Enum.Font.Gotham
-    l.TextSize = 12
-    l.TextColor3 = COLORS.dim
-    l.TextXAlignment = Enum.TextXAlignment.Left
-    l.TextWrapped = true
-    l.Text = text
-    l.Parent = holder
-    local box = Instance.new("TextBox")
-    box.Position = UDim2.new(0.45, 0, 0, 0)
-    box.Size = UDim2.new(0.55, 0, 1, 0)
-    box.BackgroundColor3 = COLORS.item
-    box.BorderSizePixel = 0
-    box.Font = Enum.Font.Gotham
-    box.TextSize = 12
-    box.TextColor3 = COLORS.text
-    box.ClearTextOnFocus = false
-    box.Text = get()
-    box.Parent = holder
-    corner(box)
-    connect(box.FocusLost, function()
-        set(box.Text)
-        box.Text = get()
-        markDirty()
-    end)
-    return box
-end
-
-local function numInput(page, text, tbl, key, min, max)
-    return uiInput(page, text, function() return tostring(tbl[key]) end, function(t)
-        local v = tonumber(t)
-        if v then tbl[key] = math.clamp(v, min, max) end
-    end)
-end
-
--- Campo que ajusta uma distribuicao {mean, sd, min, max} a partir da media.
-local function delayInput(page, text, spec, minMean, maxMean)
-    return uiInput(page, text, function() return tostring(spec.mean) end, function(t)
-        local v = tonumber(t)
-        if v then
-            spec.mean = math.clamp(v, minMean, maxMean)
-            spec.sd, spec.min, spec.max = spec.mean * 0.22, spec.mean * 0.55, spec.mean * 1.7
+-- A interface roda numa funcao propria: o chunk principal ja usa muitos locais (limite de 200 do Luau).
+local function runHub()
+    ------------------------------------------------------------------------------------------------
+    -- Interface (hub com barra lateral, cartoes, interruptores, sliders e bolinha ao minimizar)
+    ------------------------------------------------------------------------------------------------
+    local function guiParent()
+        if type(gethui) == "function" then
+            local ok, h = pcall(gethui)
+            if ok and h then return h end
         end
-    end)
-end
-
-local function listInput(page, text, tbl, key, after)
-    return uiInput(page, text, function() return table.concat(tbl[key], ", ") end, function(t)
-        tbl[key] = parseList(t)
-        if after then after() end
-    end)
-end
-
-local function setFarming(on)
-    State.farming = on
-    if not on then
-        stopTween()
-        flyStop()
-        State.status = "Parado"
-        local _, hum, root = getCharacter()
-        if hum and root then hum:MoveTo(root.Position) end
-    else
-        State.manual = false
-        scheduleBreak()
+        local ok, core = pcall(function() return game:GetService("CoreGui") end)
+        if ok and core then
+            local okW = pcall(function() local f = Instance.new("Folder"); f.Parent = core; f:Destroy() end)
+            if okW then return core end
+        end
+        return LocalPlayer:WaitForChild("PlayerGui")
     end
-end
 
--- Executa uma acao com movimento manual (pausa o farm antes).
-local function manualTask(fn)
-    if State.manual then return end
-    setFarming(false)
-    State.manual = true
-    local ok, err = pcall(fn, function() return State.running and State.manual end)
-    if not ok then warn("[Ascendia Hub] " .. tostring(err)) end
-    State.manual = false
-end
+    gui = Instance.new("ScreenGui")
+    gui.Name = tostring(rng:NextInteger(100000, 999999))
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = guiParent()
+    espFolder = Instance.new("Folder")
+    espFolder.Name = "e"
+    espFolder.Parent = gui
+    local uiScale = Instance.new("UIScale")
+    uiScale.Parent = gui
 
-local function bindingLine(f)
-    local b = CONFIG.Bindings[f]
-    return b and (Codec.pathString(b.path) .. ":" .. b.method) or "nao gravado"
-end
+    local ACCENTS = {
+        Roxo = Color3.fromRGB(139, 92, 246), Azul = Color3.fromRGB(59, 130, 246),
+        Verde = Color3.fromRGB(34, 197, 94), Vermelho = Color3.fromRGB(239, 68, 68),
+        Laranja = Color3.fromRGB(249, 115, 22), Rosa = Color3.fromRGB(236, 72, 153),
+    }
+    local ACCENT_NAMES = { "Roxo", "Azul", "Verde", "Vermelho", "Laranja", "Rosa" }
+    local function accent() return ACCENTS[CONFIG.UI.Accent] or ACCENTS.Roxo end
 
----------------- Aba Farm ----------------
-local pFarm = newTab("Farm")
-uiToggle(pFarm, "Auto-farm (F6)", function() return State.farming end, function(v) setFarming(v) end)
-uiLabel(pFarm, "", function()
-    local lvl = readLevel()
-    return ("Abates: %d   Nivel: %s   Ataque: %s"):format(State.kills, lvl and tostring(lvl) or "?",
-        Remotes.has("Attack") and "remote gravado" or CONFIG.Farm.AttackMode)
-end)
-listInput(pFarm, "Alvos (vazio = todos)", CONFIG.Farm, "TargetNames")
-listInput(pFarm, "Ignorar", CONFIG.Farm, "IgnoreNames")
-uiLabel(pFarm, "", function() return "Pasta de inimigos: " .. Codec.pathString(CONFIG.Farm.EnemyFolder) end)
-uiButton(pFarm, "Limpar pasta de inimigos", function() CONFIG.Farm.EnemyFolder = nil; markDirty() end)
-local ATTACK_MODES = { "Auto", "Button", "Action", "Tool", "Click" }
-local modeBtn = uiButton(pFarm, "", function()
-    local i = table.find(ATTACK_MODES, CONFIG.Farm.AttackMode) or 0
-    CONFIG.Farm.AttackMode = ATTACK_MODES[i % #ATTACK_MODES + 1]
-    table.clear(State.attackFailed)
-    markDirty()
-end)
-table.insert(updaters, function()
-    modeBtn.Text = "Modo de ataque: " .. CONFIG.Farm.AttackMode .. " (clique troca)"
-end)
-uiLabel(pFarm, "", function()
-    local failed = {}
-    for m in pairs(State.attackFailed) do table.insert(failed, m) end
-    return ("Usando agora: %s   Sem dano: %s"):format(State.attackUsed, #failed > 0 and table.concat(failed, ", ") or "-")
-end)
-uiToggle(pFarm, "Aprender remote de ataque sozinho", function() return CONFIG.Farm.AutoLearnAttack end,
-    function(v) CONFIG.Farm.AutoLearnAttack = v; State.autoLearnTried = false end)
-uiSection(pFarm, "Movimento ate o mob")
-local moveBtn = uiButton(pFarm, "", function()
-    CONFIG.Farm.MoveMode = (CONFIG.Farm.MoveMode == "Fly") and "Walk" or "Fly"
-    if CONFIG.Farm.MoveMode ~= "Fly" then flyStop() end
-    markDirty()
-end)
-table.insert(updaters, function()
-    moveBtn.Text = (CONFIG.Farm.MoveMode == "Fly") and "Movimento: VOAR ate o mob (clique troca)"
-        or "Movimento: ANDAR (Pathfinding) (clique troca)"
-end)
-numInput(pFarm, "Velocidade do voo (studs/s)", CONFIG.Farm, "FlySpeed", 16, 150)
-numInput(pFarm, "Distancia do mob (studs)", CONFIG.Farm, "FlyDistance", 1, 15)
-numInput(pFarm, "Altura sobre o mob", CONFIG.Farm, "FlyHeight", -5, 15)
-uiInput(pFarm, "Arma (nome exato)", function() return CONFIG.Farm.WeaponName or "" end,
-    function(t) CONFIG.Farm.WeaponName = (t ~= "" and t) or nil end)
-numInput(pFarm, "Distancia max. do alvo", CONFIG.Farm, "MaxTargetDistance", 20, 1000)
-numInput(pFarm, "Alcance de ataque", CONFIG.Farm, "AttackRange", 3, 40)
-delayInput(pFarm, "Intervalo medio de golpe (s)", CONFIG.Farm.AttackDelay, 0.12, 3)
-uiSection(pFarm, "Skills")
-uiToggle(pFarm, "Auto-skill", function() return CONFIG.Skills.Enabled end, function(v) CONFIG.Skills.Enabled = v end)
-listInput(pFarm, "Teclas (ex.: Q, E)", CONFIG.Skills, "Keys")
-delayInput(pFarm, "Cooldown medio (s)", CONFIG.Skills.Cooldown, 1, 120)
-uiLabel(pFarm, "", function()
-    local parts = {}
-    for i = 1, 4 do table.insert(parts, ("Skill%d %s"):format(i, Remotes.has("Skill" .. i) and "ok" or "-")) end
-    return "Remotes de skill: " .. table.concat(parts, "  ")
-end)
+    local C = {
+        bg = Color3.fromRGB(15, 16, 22), side = Color3.fromRGB(20, 21, 29), card = Color3.fromRGB(26, 27, 37),
+        item = Color3.fromRGB(36, 38, 51), stroke = Color3.fromRGB(48, 50, 66),
+        text = Color3.fromRGB(236, 237, 243), dim = Color3.fromRGB(148, 151, 170),
+        off = Color3.fromRGB(58, 60, 78), danger = Color3.fromRGB(220, 60, 60), good = Color3.fromRGB(34, 197, 94),
+    }
 
----------------- Aba Quest/Floor ----------------
-local pQuest = newTab("Quest")
-uiToggle(pQuest, "Auto-quest (roda junto com o farm)", function() return CONFIG.Quest.Enabled end,
-    function(v) CONFIG.Quest.Enabled = v; State.questAccepted = false end)
-uiToggle(pQuest, "Quadro de quests automatico (sem gravar)", function() return CONFIG.Quest.AutoBoard end,
-    function(v) CONFIG.Quest.AutoBoard = v end)
-uiLabel(pQuest, "", function()
-    return "Quest lida da tela: " .. (State.questText or "nenhuma") .. "   Alvo: " .. (State.questMob or "-")
-end)
-uiButton(pQuest, "Ir ao quadro agora", function()
-    manualTask(function(alive) visitQuestBoard("accept", alive) end)
-end, COLORS.act)
-uiLabel(pQuest, "", function()
-    return ("Aceitar: %s\nEntregar: %s\nNPC: %s"):format(bindingLine("QuestAccept"), bindingLine("QuestTurnIn"),
-        CONFIG.Quest.NpcPos and Codec.pathString(CONFIG.Quest.NpcPath) or "nao gravado")
-end)
-numInput(pQuest, "Abates por quest (0 = tempo)", CONFIG.Quest, "KillsPerCycle", 0, 1000)
-delayInput(pQuest, "Entregar a cada (s, media)", CONFIG.Quest.TurnInEvery, 20, 3600)
-uiButton(pQuest, "Gravar NPC de quest mais proximo", recordQuestNpc)
-uiButton(pQuest, "Ir ao NPC e interagir agora", function() manualTask(talkToQuestNpc) end)
-uiSection(pQuest, "Troca de floor")
-uiLabel(pQuest, "", function()
-    local p = CONFIG.Floor.PortalPos
-    return ("FloorUp: %s\nPortal: %s"):format(bindingLine("FloorUp"),
-        p and ("%.0f, %.0f, %.0f"):format(p.x, p.y, p.z) or "nao gravado")
-end)
-uiButton(pQuest, "Gravar posicao do portal (fique em cima)", recordPortal)
-uiButton(pQuest, "Subir floor agora", function() manualTask(floorUp) end, COLORS.act)
-uiToggle(pQuest, "Subir automatico ao atingir nivel", function() return CONFIG.Floor.AutoEnabled end,
-    function(v) CONFIG.Floor.AutoEnabled = v; State.floorDone = false end)
-numInput(pQuest, "Nivel minimo (0 = nunca)", CONFIG.Floor, "MinLevel", 0, 10000)
-uiLabel(pQuest, "Wiki: derrotar Lord of Cinder (Lv. 50) antes do Floor 2. Requisito real nao verificado.")
+    local updaters = {}  -- funcoes chamadas a cada 0,25 s para atualizar textos/estados
+    local accentParts = {} -- { inst, prop } pintados com a cor de destaque
+    local registry = { sliders = {}, toggles = {}, dropdowns = {}, inputs = {}, keybinds = {} } -- usado pelos testes
 
----------------- Aba Destino (rolls + codigos) ----------------
-local pDest = newTab("Destino")
-for _, kind in ipairs({ "Race", "Lineage", "Blessing" }) do
-    uiSection(pDest, kind)
-    listInput(pDest, "Parar ao tirar", CONFIG.Roll.Targets, kind)
-    local b = uiButton(pDest, "", function()
-        if State.rolling[kind] then State.rolling[kind] = false else rollLoop(kind) end
-    end)
-    table.insert(updaters, function()
-        local on = State.rolling[kind]
-        b.Text = (on and "Parar " or "Rolar ") .. kind .. "  (" .. bindingLine("Roll" .. kind) .. ")"
-        b.BackgroundColor3 = on and COLORS.danger or COLORS.act
-    end)
-end
-uiLabel(pDest, "Nomes da wiki: racas Cyborg, Viltrumite, Demon, Angel, Dwarf; linhagens Gojo, Otsutsuki, Hanma; bencaos Sin of Wrath, Godspeed, Sunshine.")
-numInput(pDest, "Max. spins por rodada", CONFIG.Roll, "MaxSpins", 1, 500)
-uiSection(pDest, "Codigos")
-uiLabel(pDest, "", function()
-    local pending = 0
-    for _, c in ipairs(CODES) do if not CONFIG.Codes.Redeemed[c] then pending += 1 end end
-    return ("%d codigos na lista, %d pendentes. RedeemCode: %s"):format(#CODES, pending, bindingLine("RedeemCode"))
-end)
-local codeBtn = uiButton(pDest, "", function()
-    if State.redeeming then State.redeeming = false else redeemAll() end
-end)
-table.insert(updaters, function()
-    codeBtn.Text = State.redeeming and "Parar resgate" or "Resgatar codigos pendentes"
-    codeBtn.BackgroundColor3 = State.redeeming and COLORS.danger or COLORS.act
-end)
-uiButton(pDest, "Esquecer codigos ja tentados", function() CONFIG.Codes.Redeemed = {}; markDirty() end)
+    local function corner(inst, r) local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 8); c.Parent = inst; return c end
+    local function stroke(inst, color, t) local s = Instance.new("UIStroke"); s.Color = color or C.stroke; s.Thickness = t or 1; s.Parent = inst; return s end
+    local function paintAccent(inst, prop) table.insert(accentParts, { inst, prop }); inst[prop] = accent() end
+    local function pad(inst, px)
+        local p = Instance.new("UIPadding")
+        p.PaddingLeft, p.PaddingRight, p.PaddingTop, p.PaddingBottom = UDim.new(0, px), UDim.new(0, px), UDim.new(0, px), UDim.new(0, px)
+        p.Parent = inst
+    end
+    local function text(parent, str, size, color, font)
+        local l = Instance.new("TextLabel")
+        l.BackgroundTransparency = 1
+        l.Font = font or Enum.Font.Gotham
+        l.TextSize = size or 13
+        l.TextColor3 = color or C.text
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.TextWrapped = true
+        l.Text = str
+        l.Parent = parent
+        return l
+    end
+    local function isPress(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+    end
+    local function isMove(input)
+        return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+    end
 
----------------- Aba Loot/Craft ----------------
-local pLoot = newTab("Loot")
-uiToggle(pLoot, "Auto-coleta (junto com o farm)", function() return CONFIG.Loot.Enabled end,
-    function(v) CONFIG.Loot.Enabled = v end)
-uiLabel(pLoot, "", function()
-    return ("Pasta: %s\nCollect: %s"):format(Codec.pathString(CONFIG.Loot.Folder), bindingLine("Collect"))
-end)
-listInput(pLoot, "Nomes de drop", CONFIG.Loot, "Names", rebuildLootSet)
-numInput(pLoot, "Raio de coleta", CONFIG.Loot, "Radius", 5, 200)
-uiToggle(pLoot, "Usar firetouchinterest (mais arriscado)", function() return CONFIG.Loot.UseTouch end,
-    function(v) CONFIG.Loot.UseTouch = v end)
-uiButton(pLoot, "Limpar pasta/nomes de drop", function()
-    CONFIG.Loot.Folder = nil; CONFIG.Loot.Names = {}; rebuildLootSet(); markDirty()
-end)
-uiSection(pLoot, "Crafting")
-uiLabel(pLoot, "", function() return "Craft: " .. bindingLine("Craft") end)
-numInput(pLoot, "Repeticoes", CONFIG.Craft, "Count", 1, 500)
-local craftBtn = uiButton(pLoot, "", function()
-    if State.crafting then State.crafting = false else craftLoop() end
-end)
-table.insert(updaters, function()
-    craftBtn.Text = State.crafting and "Parar craft" or "Repetir craft gravado"
-    craftBtn.BackgroundColor3 = State.crafting and COLORS.danger or COLORS.act
-end)
-
----------------- Aba ESP/Mover ----------------
-local pEsp = newTab("ESP/Mover")
-uiToggle(pEsp, "ESP de mobs", function() return CONFIG.ESP.Mobs end, function(v) CONFIG.ESP.Mobs = v end)
-uiToggle(pEsp, "ESP de bosses", function() return CONFIG.ESP.Bosses end, function(v) CONFIG.ESP.Bosses = v end)
-uiToggle(pEsp, "ESP de loot", function() return CONFIG.ESP.Loot end, function(v) CONFIG.ESP.Loot = v end)
-numInput(pEsp, "Distancia do ESP", CONFIG.ESP, "MaxDistance", 50, 5000)
-numInput(pEsp, "HP minimo p/ boss", CONFIG.ESP, "BossHealth", 100, 1e7)
-uiSection(pEsp, "Movimento")
-numInput(pEsp, "Multiplicador de velocidade (1 = off)", CONFIG.Move, "SpeedMultiplier", 1, 2)
-uiLabel(pEsp, "", function() return ("Reversoes do WalkSpeed no ultimo minuto: %d"):format(#Speed.reverts) end)
-uiButton(pEsp, "Testar se o jogo reverte velocidade (5s)", speedTest)
-uiToggle(pEsp, "Montar ao iniciar o farm", function() return CONFIG.Move.AutoMount end,
-    function(v) CONFIG.Move.AutoMount = v end)
-uiLabel(pEsp, "", function() return "Mount: " .. bindingLine("Mount") end)
-numInput(pEsp, "Pausar se jogador a (studs, 0=off)", CONFIG.Safety, "PlayerNearPause", 0, 500)
-
----------------- Aba Aprender ----------------
-local pLearn = newTab("Aprender")
-uiToggle(pLearn, "Spy de remotes (modo aprendizado)", function() return Learn.enabled end, function(v)
-    if v and not installSpy() then return end
-    Learn.enabled = v
-end)
-local featBtn = uiButton(pLearn, "", function()
-    Learn.selected = Learn.selected % #FEATURES + 1
-    Learn.dirty = true
-end)
-table.insert(updaters, function()
-    local f = FEATURES[Learn.selected]
-    featBtn.Text = ("Funcao: %s (clique troca) [%s]"):format(f, bindingLine(f))
-end)
-local armBtn = uiButton(pLearn, "", function()
-    if not Learn.enabled then notify("Ligue o spy primeiro."); return end
-    Learn.armed = { feature = FEATURES[Learn.selected], untilT = os.clock() + 15 }
-    notify("Faca a acao de " .. FEATURES[Learn.selected] .. " no jogo nos proximos 15s.")
-end, COLORS.act)
-table.insert(updaters, function()
-    local a = Learn.armed
-    if a and os.clock() > a.untilT then Learn.armed = nil; a = nil end
-    armBtn.Text = a and ("Gravando %s... %ds"):format(a.feature, math.ceil(a.untilT - os.clock()))
-        or "Gravar proxima chamada (15s)"
-end)
-uiButton(pLearn, "Apagar binding da funcao selecionada", function()
-    CONFIG.Bindings[FEATURES[Learn.selected]] = nil
-    markDirty()
-    Learn.dirty = true
-end, COLORS.danger)
-uiLabel(pLearn, "Chamadas recentes: clique = liga a funcao selecionada; botao direito = mostra os argumentos no F9. [ruido] = remote que dispara sozinho o tempo todo.")
-local logList = Instance.new("Frame")
-logList.Size = UDim2.new(1, -6, 0, 0)
-logList.AutomaticSize = Enum.AutomaticSize.Y
-logList.BackgroundTransparency = 1
-logList.LayoutOrder = nextOrder()
-logList.Parent = pLearn
-Instance.new("UIListLayout", logList).Padding = UDim.new(0, 2)
-
-uiSection(pLearn, "Descoberta")
-uiButton(pLearn, "Achar pasta de inimigos", findEnemyFolders)
-uiButton(pLearn, "Analisar drops recentes (mate um mob antes)", analyzeDrops)
-uiButton(pLearn, "Escanear tudo (console F9)", scanAll)
-local candTitle = uiLabel(pLearn, "")
-local candList = Instance.new("Frame")
-candList.Size = UDim2.new(1, -6, 0, 0)
-candList.AutomaticSize = Enum.AutomaticSize.Y
-candList.BackgroundTransparency = 1
-candList.LayoutOrder = nextOrder()
-candList.Parent = pLearn
-Instance.new("UIListLayout", candList).Padding = UDim.new(0, 2)
-
-local function smallButton(parent, text, color)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, 0, 0, 22)
-    b.BackgroundColor3 = color
-    b.BorderSizePixel = 0
-    b.Font = Enum.Font.Code
-    b.TextSize = 11
-    b.TextColor3 = COLORS.text
-    b.TextXAlignment = Enum.TextXAlignment.Left
-    b.TextTruncate = Enum.TextTruncate.AtEnd
-    b.Text = " " .. text
-    b.Parent = parent
-    corner(b, 4)
-    return b
-end
-
-local function refreshLearnLists()
-    for _, c in ipairs(logList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-    for i, e in ipairs(Learn.entries) do
-        if i > 25 then break end
-        local text = ("%s %s %s (%d args)%s%s"):format(e.time, e.method == "InvokeServer" and "Invoke" or "Fire",
-            Codec.pathString(e.path), e.n, e.count > 1 and (" x" .. e.count) or "", e.noisy and " [ruido]" or "")
-        local b = smallButton(logList, text, e.noisy and COLORS.off or COLORS.item)
-        b.MouseButton1Click:Connect(function() bindEntry(e, FEATURES[Learn.selected]) end)
-        b.MouseButton2Click:Connect(function()
-            print(("[Ascendia Hub] %s %s"):format(Codec.pathString(e.path), e.method))
-            for a = 1, e.n do
-                local ok, json = pcall(HttpService.JSONEncode, HttpService, e.raw[a])
-                local okH, hint = pcall(HttpService.JSONEncode, HttpService, e.hints[a])
-                print(("  arg%d = %s   dica: %s"):format(a, ok and json or "?", (e.hints[a] and okH) and hint or "-"))
+    -- Arrastar com mouse ou toque. onClick e chamado quando quase nao houve movimento.
+    local function makeDraggable(handle, target, onClick)
+        local dragging, startInput, startPos, moved = false, nil, nil, false
+        connect(handle.InputBegan, function(input)
+            if isPress(input) then
+                dragging, startInput, startPos, moved = true, input.Position, target.Position, false
+            end
+        end)
+        connect(UserInputService.InputChanged, function(input)
+            if dragging and isMove(input) then
+                local delta = input.Position - startInput
+                if delta.Magnitude > 6 then moved = true end
+                local s = uiScale.Scale
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X / s,
+                    startPos.Y.Scale, startPos.Y.Offset + delta.Y / s)
+            end
+        end)
+        connect(UserInputService.InputEnded, function(input)
+            if dragging and isPress(input) then
+                dragging = false
+                if not moved and onClick then onClick() end
             end
         end)
     end
-    for _, c in ipairs(candList:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-    candTitle.Text = Discovery.title
-    for _, cand in ipairs(Discovery.candidates) do
-        local b = smallButton(candList, cand.text, COLORS.act)
-        b.MouseButton1Click:Connect(cand.apply)
+
+    ---------------- Janela ----------------
+    local window = Instance.new("Frame")
+    window.Size = UDim2.fromOffset(560, 390)
+    window.Position = UDim2.new(0.5, -280, 0.5, -195)
+    window.BackgroundColor3 = C.bg
+    window.BorderSizePixel = 0
+    window.Active = true
+    window.Parent = gui
+    corner(window, 12)
+    stroke(window, C.stroke)
+
+    local topbar = Instance.new("Frame")
+    topbar.Size = UDim2.new(1, 0, 0, 42)
+    topbar.BackgroundTransparency = 1
+    topbar.Active = true
+    topbar.Parent = window
+
+    local logo = Instance.new("Frame")
+    logo.Size = UDim2.fromOffset(26, 26)
+    logo.Position = UDim2.fromOffset(12, 8)
+    logo.Parent = topbar
+    corner(logo, 13)
+    paintAccent(logo, "BackgroundColor3")
+    local logoT = text(logo, "A", 15, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+    logoT.Size = UDim2.fromScale(1, 1)
+    logoT.TextXAlignment = Enum.TextXAlignment.Center
+
+    local title = text(topbar, "Ascendia Hub", 15, C.text, Enum.Font.GothamBold)
+    title.Position = UDim2.fromOffset(46, 4)
+    title.Size = UDim2.new(0, 200, 0, 20)
+    local subtitle = text(topbar, "", 11, C.dim)
+    subtitle.Position = UDim2.fromOffset(46, 22)
+    subtitle.Size = UDim2.new(0, 300, 0, 14)
+    table.insert(updaters, function()
+        subtitle.Text = ("v4  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+    end)
+
+    local function topButton(str, xOffset, color)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(28, 28)
+        b.Position = UDim2.new(1, xOffset, 0, 7)
+        b.BackgroundColor3 = color or C.item
+        b.Text = str
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 16
+        b.TextColor3 = C.text
+        b.AutoButtonColor = true
+        b.Parent = topbar
+        corner(b, 8)
+        return b
     end
-end
+    local minBtn = topButton("-", -40)
 
----------------- Aba Config ----------------
-local pCfg = newTab("Config")
-uiLabel(pCfg, "", function()
-    return canSave and ("Config salva em " .. CONFIG_FILE .. (configDirty and " (alteracoes pendentes)" or ""))
-        or "Executor sem writefile: a config NAO sera salva."
-end)
-uiButton(pCfg, "Salvar agora", function() if saveConfig() then notify("Config salva.") end end, COLORS.on)
-uiLabel(pCfg, "", function()
-    local lines = {}
-    for _, f in ipairs(FEATURES) do table.insert(lines, ("%s: %s"):format(f, bindingLine(f))) end
-    return table.concat(lines, "\n")
-end)
-uiSection(pCfg, "Humanizacao e seguranca")
-uiInput(pCfg, "Pausa longa a cada (min, de)", function() return tostring(CONFIG.Human.BreakEveryMin / 60) end, function(t)
-    local v = tonumber(t)
-    if v then
-        CONFIG.Human.BreakEveryMin = math.clamp(v, 1, 120) * 60
-        CONFIG.Human.BreakEveryMax = math.max(CONFIG.Human.BreakEveryMax, CONFIG.Human.BreakEveryMin)
+    local divider = Instance.new("Frame")
+    divider.Size = UDim2.new(1, 0, 0, 1)
+    divider.Position = UDim2.fromOffset(0, 42)
+    divider.BackgroundColor3 = C.stroke
+    divider.BorderSizePixel = 0
+    divider.Parent = window
+
+    local sidebar = Instance.new("ScrollingFrame")
+    sidebar.Size = UDim2.new(0, 132, 1, -52)
+    sidebar.Position = UDim2.fromOffset(8, 48)
+    sidebar.BackgroundColor3 = C.side
+    sidebar.BorderSizePixel = 0
+    sidebar.ScrollBarThickness = 0
+    sidebar.CanvasSize = UDim2.new()
+    sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    sidebar.Parent = window
+    corner(sidebar, 10)
+    pad(sidebar, 6)
+    local sideList = Instance.new("UIListLayout")
+    sideList.Padding = UDim.new(0, 4)
+    sideList.SortOrder = Enum.SortOrder.LayoutOrder
+    sideList.Parent = sidebar
+
+    local content = Instance.new("Frame")
+    content.Size = UDim2.new(1, -156, 1, -52)
+    content.Position = UDim2.fromOffset(148, 48)
+    content.BackgroundTransparency = 1
+    content.Parent = window
+
+    ---------------- Bolinha (minimizado) ----------------
+    local bubble = Instance.new("TextButton")
+    bubble.Size = UDim2.fromOffset(54, 54)
+    bubble.Position = UDim2.new(0, 24, 0.5, -27)
+    bubble.Text = "A"
+    bubble.Font = Enum.Font.GothamBold
+    bubble.TextSize = 22
+    bubble.TextColor3 = Color3.new(1, 1, 1)
+    bubble.AutoButtonColor = false
+    bubble.Visible = false
+    bubble.Parent = gui
+    corner(bubble, 27)
+    paintAccent(bubble, "BackgroundColor3")
+    local bubbleRing = stroke(bubble, C.off, 3)
+    table.insert(updaters, function()
+        bubbleRing.Color = State.farming and C.good or C.off
+    end)
+
+    local function setMinimized(min)
+        window.Visible = not min
+        bubble.Visible = min
     end
-end)
-uiInput(pCfg, "Pausa longa a cada (min, ate)", function() return tostring(CONFIG.Human.BreakEveryMax / 60) end, function(t)
-    local v = tonumber(t)
-    if v then CONFIG.Human.BreakEveryMax = math.clamp(v * 60, CONFIG.Human.BreakEveryMin, 7200) end
-end)
-numInput(pCfg, "Vida minima (%)", CONFIG.Safety, "LowHealthPercent", 0, 95)
-numInput(pCfg, "Remotes por segundo (max)", CONFIG.Safety, "RemoteBudgetPerSec", 1, 20)
-uiButton(pCfg, "Apagar TODOS os bindings", function() CONFIG.Bindings = {}; markDirty(); Learn.dirty = true end, COLORS.danger)
-local unloadBtn = uiButton(pCfg, "Descarregar hub (End)", function() end, COLORS.danger)
-uiLabel(pCfg, "", function() return table.concat(State.log, "\n") end)
+    connect(minBtn.MouseButton1Click, function() setMinimized(true) end)
+    makeDraggable(topbar, window)
+    makeDraggable(bubble, bubble, function() setMinimized(false) end)
 
-selectTab("Farm")
-
-------------------------------------------------------------------------------------------------
--- Ciclo de vida
-------------------------------------------------------------------------------------------------
-local function unload()
-    if not State.running then return end
-    State.running = false
-    State.farming = false
-    State.redeeming, State.crafting, State.manual = false, false, false
-    for k in pairs(State.rolling) do State.rolling[k] = false end
-    Learn.enabled = false
-    stopTween()
-    flyStop()
-    if configDirty then saveConfig() end
-    if Learn.hooked and Learn.oldNamecall and type(hookmetamethod) == "function" then
-        -- O hook fica inerte (Learn.enabled=false) mesmo se a restauracao falhar.
-        pcall(hookmetamethod, game, "__namecall", Learn.oldNamecall)
+    ---------------- Abas ----------------
+    local tabs, tabButtons, tabOrder = {}, {}, 0
+    local function selectTab(name)
+        for n, page in pairs(tabs) do
+            local on = n == name
+            page.Visible = on
+            tabButtons[n].BackgroundColor3 = on and C.item or C.side
+            tabButtons[n].TextColor3 = on and C.text or C.dim
+            tabButtons[n]:FindFirstChild("Bar").Visible = on
+        end
     end
-    for _, c in ipairs(State.connections) do pcall(function() c:Disconnect() end) end
-    table.clear(State.connections)
-    local _, hum, root = getCharacter()
-    if hum and root then
-        hum:MoveTo(root.Position)
-        if Speed.lastSet and Speed.base and math.abs(hum.WalkSpeed - Speed.lastSet) < 0.01 then hum.WalkSpeed = Speed.base end
+
+    local function newTab(name, icon)
+        tabOrder += 1
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 32)
+        b.BackgroundColor3 = C.side
+        b.AutoButtonColor = false
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 13
+        b.TextColor3 = C.dim
+        b.TextXAlignment = Enum.TextXAlignment.Left
+        b.Text = "   " .. icon .. "  " .. name
+        b.LayoutOrder = tabOrder
+        b.Parent = sidebar
+        corner(b, 8)
+        local bar = Instance.new("Frame")
+        bar.Name = "Bar"
+        bar.Size = UDim2.new(0, 3, 0.6, 0)
+        bar.Position = UDim2.new(0, 0, 0.2, 0)
+        bar.BorderSizePixel = 0
+        bar.Visible = false
+        bar.Parent = b
+        paintAccent(bar, "BackgroundColor3")
+        local page = Instance.new("ScrollingFrame")
+        page.Size = UDim2.fromScale(1, 1)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = C.stroke
+        page.CanvasSize = UDim2.new()
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.Parent = content
+        local list = Instance.new("UIListLayout")
+        list.Padding = UDim.new(0, 8)
+        list.SortOrder = Enum.SortOrder.LayoutOrder
+        list.Parent = page
+        local p = Instance.new("UIPadding")
+        p.PaddingRight = UDim.new(0, 6)
+        p.Parent = page
+        tabs[name], tabButtons[name] = page, b
+        connect(b.MouseButton1Click, function() selectTab(name) end)
+        return page
     end
-    if gui then gui:Destroy() end
-    env.__AscendiaHub = nil
-    print("[Ascendia Hub] Descarregado.")
-end
-connect(unloadBtn.MouseButton1Click, unload)
 
-local function keyFromName(name, fallback)
-    local ok, key = pcall(function() return Enum.KeyCode[name] end)
-    return (ok and key) or fallback
-end
-
-connect(UserInputService.InputBegan, function(input, processed)
-    if processed then return end
-    local k = CONFIG.Keys
-    if input.KeyCode == keyFromName(k.Toggle, Enum.KeyCode.F6) then
-        setFarming(not State.farming)
-    elseif input.KeyCode == keyFromName(k.Unload, Enum.KeyCode.End) then
-        unload()
-    elseif input.KeyCode == keyFromName(k.HideUI, Enum.KeyCode.RightControl) then
-        window.Visible = not window.Visible
+    -- Cartao (secao) com titulo; os itens entram em ordem.
+    local cardOrder = 0
+    local function card(page, titleStr)
+        cardOrder += 1
+        local f = Instance.new("Frame")
+        f.Size = UDim2.new(1, 0, 0, 0)
+        f.AutomaticSize = Enum.AutomaticSize.Y
+        f.BackgroundColor3 = C.card
+        f.LayoutOrder = cardOrder
+        f.Parent = page
+        corner(f, 10)
+        pad(f, 10)
+        local list = Instance.new("UIListLayout")
+        list.Padding = UDim.new(0, 6)
+        list.SortOrder = Enum.SortOrder.LayoutOrder
+        list.Parent = f
+        if titleStr then
+            local t = text(f, titleStr, 13, C.text, Enum.Font.GothamBold)
+            t.Size = UDim2.new(1, 0, 0, 16)
+            t.LayoutOrder = 0
+        end
+        f:SetAttribute("n", 0)
+        return f
     end
-end)
+    local function nextIn(c)
+        local n = (c:GetAttribute("n") or 0) + 1
+        c:SetAttribute("n", n)
+        return n
+    end
 
-connect(RunService.Heartbeat, function(dt)
-    local ok, err = pcall(flyStep, dt)
-    if not ok then warnOnce("fly", "Erro no voo: " .. tostring(err)); flyStop() end
-end)
+    local function row(c, height)
+        local r = Instance.new("Frame")
+        r.Size = UDim2.new(1, 0, 0, height or 34)
+        r.BackgroundTransparency = 1
+        r.LayoutOrder = nextIn(c)
+        r.Parent = c
+        return r
+    end
 
--- Anti-AFK: responde ao Idled do proprio Roblox (dispara apos ~20 min sem entrada).
-connect(LocalPlayer.Idled, function()
-    VirtualUser:CaptureController()
-    VirtualUser:ClickButton2(Vector2.new())
-end)
+    local function rowLabels(r, label, desc, rightWidth)
+        local l = text(r, label, 13, C.text, Enum.Font.GothamMedium)
+        l.Size = UDim2.new(1, -(rightWidth + 8), 0, desc and 16 or 34)
+        l.TextTruncate = Enum.TextTruncate.AtEnd
+        if desc then
+            local d = text(r, desc, 11, C.dim)
+            d.Position = UDim2.fromOffset(0, 16)
+            d.Size = UDim2.new(1, -(rightWidth + 8), 0, 18)
+            d.TextTruncate = Enum.TextTruncate.AtEnd
+        end
+        return l
+    end
 
-connect(LocalPlayer.CharacterAdded, function()
-    stopTween()
-    flyStop()
-    State.mountedChar = nil
-end)
+    -- Le/escreve um caminho "Farm.FlySpeed" em CONFIG.
+    local function getPath(path)
+        local cur = CONFIG
+        for part in string.gmatch(path, "[^%.]+") do cur = cur[part] end
+        return cur
+    end
+    local function setPath(path, value)
+        local cur, last = CONFIG, nil
+        local parts = {}
+        for part in string.gmatch(path, "[^%.]+") do table.insert(parts, part) end
+        for i = 1, #parts - 1 do cur = cur[parts[i]] end
+        last = parts[#parts]
+        cur[last] = value
+        markDirty()
+    end
 
--- Atualizacao da UI e tarefas leves, no nosso proprio thread.
-task.spawn(function()
-    local lastEsp, lastSave = 0, os.clock()
-    while State.running do
-        statusBar.Text = "Status: " .. State.status
-        for _, fn in ipairs(updaters) do pcall(fn) end
+    local function toggle(c, label, desc, get, set)
+        local r = row(c, desc and 36 or 30)
+        rowLabels(r, label, desc, 46)
+        local sw = Instance.new("TextButton")
+        sw.Size = UDim2.fromOffset(40, 22)
+        sw.Position = UDim2.new(1, -40, 0.5, -11)
+        sw.Text = ""
+        sw.AutoButtonColor = false
+        sw.Parent = r
+        corner(sw, 11)
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(16, 16)
+        knob.BackgroundColor3 = Color3.new(1, 1, 1)
+        knob.Parent = sw
+        corner(knob, 8)
+        connect(sw.MouseButton1Click, function() set(not get()); markDirty() end)
+        table.insert(updaters, function()
+            local on = get() and true or false
+            sw.BackgroundColor3 = on and accent() or C.off
+            knob.Position = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
+        end)
+        table.insert(registry.toggles, { label = label, button = sw, get = get })
+        return sw
+    end
+    local function toggleP(c, label, desc, path)
+        return toggle(c, label, desc, function() return getPath(path) end, function(v) setPath(path, v) end)
+    end
+
+    local function fmtNum(v, step)
+        if step >= 1 then return tostring(math.floor(v + 0.5)) end
+        local decimals = step >= 0.1 and 1 or 2
+        return string.format("%." .. decimals .. "f", v)
+    end
+
+    local function slider(c, label, desc, get, set, min, max, step, suffix)
+        local r = row(c, desc and 50 or 42)
+        local l = rowLabels(r, label, desc, 70)
+        l.Size = UDim2.new(1, -78, 0, 16)
+        local val = text(r, "", 12, C.dim, Enum.Font.GothamMedium)
+        val.Size = UDim2.new(0, 70, 0, 16)
+        val.Position = UDim2.new(1, -70, 0, 0)
+        val.TextXAlignment = Enum.TextXAlignment.Right
+        local bar = Instance.new("TextButton")
+        bar.Text = ""
+        bar.AutoButtonColor = false
+        bar.Size = UDim2.new(1, 0, 0, 8)
+        bar.Position = UDim2.new(0, 0, 1, -10)
+        bar.BackgroundColor3 = C.item
+        bar.Parent = r
+        corner(bar, 4)
+        local fill = Instance.new("Frame")
+        fill.BorderSizePixel = 0
+        fill.Parent = bar
+        corner(fill, 4)
+        paintAccent(fill, "BackgroundColor3")
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(14, 14)
+        knob.AnchorPoint = Vector2.new(0.5, 0.5)
+        knob.BackgroundColor3 = Color3.new(1, 1, 1)
+        knob.Parent = bar
+        corner(knob, 7)
+        local function setFromX(x)
+            local w = bar.AbsoluteSize.X
+            if w <= 0 then return end
+            local rel = math.clamp((x - bar.AbsolutePosition.X) / w, 0, 1)
+            local v = min + math.floor(rel * (max - min) / step + 0.5) * step
+            set(math.clamp(v, min, max))
+            markDirty()
+        end
+        local dragging = false
+        connect(bar.InputBegan, function(input)
+            if isPress(input) then dragging = true; setFromX(input.Position.X) end
+        end)
+        connect(UserInputService.InputChanged, function(input)
+            if dragging and isMove(input) then setFromX(input.Position.X) end
+        end)
+        connect(UserInputService.InputEnded, function(input)
+            if isPress(input) then dragging = false end
+        end)
+        table.insert(updaters, function()
+            local v = get()
+            local rel = math.clamp((v - min) / (max - min), 0, 1)
+            fill.Size = UDim2.new(rel, 0, 1, 0)
+            knob.Position = UDim2.new(rel, 0, 0.5, 0)
+            val.Text = fmtNum(v, step) .. (suffix or "")
+        end)
+        table.insert(registry.sliders, { label = label, get = get, set = set, min = min, max = max, step = step, bar = bar })
+        return bar
+    end
+    local function sliderP(c, label, desc, path, min, max, step, suffix)
+        return slider(c, label, desc, function() return getPath(path) end, function(v) setPath(path, v) end, min, max, step, suffix)
+    end
+
+    -- Distribuicao {mean, sd, min, max}: slider da media; variacao fixa em +-~25%.
+    local function delaySlider(c, label, desc, spec, min, max, step, suffix)
+        return slider(c, label, desc, function() return spec.mean end, function(v)
+            spec.mean = v
+            spec.sd, spec.min, spec.max = v * 0.22, math.max(v * 0.6, 0.08), v * 1.7
+        end, min, max, step, suffix)
+    end
+
+    -- Seletor: clique avanca para a proxima opcao (funciona igual no PC e no celular).
+    local function dropdown(c, label, desc, options, labels, get, set)
+        local r = row(c, desc and 36 or 30)
+        rowLabels(r, label, desc, 140)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(136, 26)
+        b.Position = UDim2.new(1, -136, 0.5, -13)
+        b.BackgroundColor3 = C.item
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
+        b.TextColor3 = C.text
+        b.Parent = r
+        corner(b, 7)
+        stroke(b, C.stroke)
+        connect(b.MouseButton1Click, function()
+            local i = table.find(options, get()) or 0
+            set(options[i % #options + 1])
+            markDirty()
+        end)
+        table.insert(updaters, function()
+            local i = table.find(options, get())
+            b.Text = ((i and labels[i]) or tostring(get())) .. "  >"
+        end)
+        table.insert(registry.dropdowns, { label = label, button = b, get = get, options = options })
+        return b
+    end
+    local function dropdownP(c, label, desc, path, options, labels)
+        return dropdown(c, label, desc, options, labels, function() return getPath(path) end, function(v) setPath(path, v) end)
+    end
+
+    local function input(c, label, desc, get, set, placeholder)
+        local r = row(c, desc and 36 or 30)
+        rowLabels(r, label, desc, 170)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.fromOffset(166, 26)
+        box.Position = UDim2.new(1, -166, 0.5, -13)
+        box.BackgroundColor3 = C.item
+        box.Font = Enum.Font.Gotham
+        box.TextSize = 12
+        box.TextColor3 = C.text
+        box.PlaceholderText = placeholder or ""
+        box.PlaceholderColor3 = C.dim
+        box.ClearTextOnFocus = false
+        box.TextTruncate = Enum.TextTruncate.AtEnd
+        box.Text = get()
+        box.Parent = r
+        corner(box, 7)
+        stroke(box, C.stroke)
+        connect(box.FocusLost, function()
+            set(box.Text)
+            box.Text = get()
+            markDirty()
+        end)
+        table.insert(updaters, function()
+            if not box:IsFocused() then box.Text = get() end
+        end)
+        table.insert(registry.inputs, { label = label, box = box, get = get, set = set })
+        return box
+    end
+    local function listInputP(c, label, desc, path, placeholder, after)
+        return input(c, label, desc, function() return table.concat(getPath(path), ", ") end, function(t)
+            setPath(path, parseList(t))
+            if after then after() end
+        end, placeholder)
+    end
+
+    local function button(c, label, fn, style)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 32)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 13
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Text = label
+        b.LayoutOrder = nextIn(c)
+        b.Parent = c
+        corner(b, 8)
+        if style == "danger" then
+            b.BackgroundColor3 = C.danger
+        elseif style == "plain" then
+            b.BackgroundColor3 = C.item
+        else
+            paintAccent(b, "BackgroundColor3")
+        end
+        connect(b.MouseButton1Click, function() task.spawn(fn) end)
+        return b
+    end
+
+    local function info(c, fn, size)
+        local l = text(c, "", size or 12, C.dim)
+        l.Size = UDim2.new(1, 0, 0, 0)
+        l.AutomaticSize = Enum.AutomaticSize.Y
+        l.LayoutOrder = nextIn(c)
+        table.insert(updaters, function() l.Text = fn() end)
+        return l
+    end
+
+    local capturingKey = nil -- { path, button }
+    local function keybind(c, label, desc, path)
+        local r = row(c, desc and 36 or 30)
+        rowLabels(r, label, desc, 110)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(106, 26)
+        b.Position = UDim2.new(1, -106, 0.5, -13)
+        b.BackgroundColor3 = C.item
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
+        b.TextColor3 = C.text
+        b.Parent = r
+        corner(b, 7)
+        stroke(b, C.stroke)
+        connect(b.MouseButton1Click, function() capturingKey = { path = path, button = b } end)
+        table.insert(updaters, function()
+            if capturingKey and capturingKey.button == b then b.Text = "aperte uma tecla" else b.Text = "[" .. getPath(path) .. "]" end
+        end)
+        table.insert(registry.keybinds, { label = label, path = path, button = b })
+        return b
+    end
+
+    ---------------- Acoes compartilhadas ----------------
+    local function setFarming(on)
+        State.farming = on
+        if not on then
+            stopTween()
+            flyStop()
+            State.status = "Parado"
+            local _, hum, root = getCharacter()
+            if hum and root then hum:MoveTo(root.Position) end
+        else
+            State.manual = false
+            State.sessionStart = State.sessionStart or os.clock()
+            scheduleBreak()
+        end
+    end
+
+    -- Acao com movimento manual (pausa o farm antes).
+    local function manualTask(fn)
+        if State.manual then return end
+        setFarming(false)
+        State.manual = true
+        local ok, err = pcall(fn, function() return State.running and State.manual end)
+        if not ok then warn("[Ascendia Hub] " .. tostring(err)) end
+        State.manual = false
+        flyStop()
+    end
+
+    local function panic()
+        setFarming(false)
+        State.manual, State.redeeming, State.crafting = false, false, false
+        for k in pairs(State.rolling) do State.rolling[k] = false end
+        flyStop()
+        setMinimized(true)
+        notify("Panico: tudo parado.")
+    end
+
+    local function bindingLine(f)
+        local b = CONFIG.Bindings[f]
+        return b and (Codec.pathString(b.path) .. ":" .. b.method) or "nao gravado"
+    end
+
+    local ACTION_TEXT = {
+        REST = "Recuperando vida", WAIT = "Esperando jogador sair", BREAK = "Pausa humana",
+        GET_QUEST = "Pegando quest", TURN_IN = "Entregando quest", FARM_QUEST = "Matando mob da quest",
+        FARM_ANY = "Matando mob proximo", SEEK_QUEST = "Procurando mob da quest", SEARCH = "Procurando alvos",
+    }
+
+    local function sessionTime()
+        if not State.sessionStart then return 0 end
+        return os.clock() - State.sessionStart
+    end
+
+    ---------------- Aba Inicio ----------------
+    local pHome = newTab("Inicio", ">")
+    do
+        local c = card(pHome, nil)
+        local big = Instance.new("TextButton")
+        big.Size = UDim2.new(1, 0, 0, 46)
+        big.Font = Enum.Font.GothamBold
+        big.TextSize = 16
+        big.TextColor3 = Color3.new(1, 1, 1)
+        big.LayoutOrder = nextIn(c)
+        big.Parent = c
+        corner(big, 10)
+        connect(big.MouseButton1Click, function() setFarming(not State.farming) end)
+        table.insert(updaters, function()
+            big.Text = State.farming and ("PARAR FARM  [" .. CONFIG.Keys.Toggle .. "]") or ("INICIAR FARM  [" .. CONFIG.Keys.Toggle .. "]")
+            big.BackgroundColor3 = State.farming and C.danger or accent()
+        end)
+        info(c, function()
+            local a = State.farming and (ACTION_TEXT[State.action] or "-") or "Parado"
+            return ("Agora: %s\nDetalhe: %s"):format(a, State.status)
+        end, 13)
+    end
+    do
+        local c = card(pHome, "Quest")
+        toggleP(c, "Fazer quests sozinho", "Pega no quadro, mata os mobs pedidos e entrega", "Quest.Enabled")
+        info(c, function()
+            return ("Quest na tela: %s\nAlvo da quest: %s\nQuests entregues: %d"):format(
+                State.questText or "nenhuma lida", State.questMob or "-", State.questsDone or 0)
+        end)
+    end
+    do
+        local c = card(pHome, "Sessao")
+        info(c, function()
+            local t = sessionTime()
+            local perHour = t > 60 and State.kills / (t / 3600) or 0
+            local lvl = readLevel()
+            return ("Tempo: %dm %02ds   Abates: %d (%.0f/h)\nNivel: %s   Ataque: %s"):format(
+                math.floor(t / 60), math.floor(t % 60), State.kills, perHour, lvl and tostring(lvl) or "?", State.attackUsed)
+        end)
+    end
+
+    ---------------- Aba Farm ----------------
+    local pFarm = newTab("Farm", "#")
+    do
+        local c = card(pFarm, "Alvos")
+        dropdownP(c, "Prioridade", "Quem atacar primeiro", "Farm.TargetPriority", { "Nearest", "LowestHP" }, { "Mais perto", "Menos vida" })
+        listInputP(c, "So estes mobs", "Vazio = todos (a quest tem prioridade)", "Farm.TargetNames", "ex.: Slime, Wolf")
+        listInputP(c, "Nunca atacar", nil, "Farm.IgnoreNames", "ex.: Npc, Dummy")
+        sliderP(c, "Distancia maxima", "Ate onde procura mob comum", "Farm.MaxTargetDistance", 20, 1000, 10, " st")
+        sliderP(c, "Tempo maximo por alvo", "Desiste se nao matar", "Farm.TargetTimeout", 10, 120, 1, " s")
+        info(c, function() return "Pasta de inimigos: " .. Codec.pathString(CONFIG.Farm.EnemyFolder) end)
+        button(c, "Limpar pasta de inimigos", function() CONFIG.Farm.EnemyFolder = nil; markDirty() end, "plain")
+    end
+    do
+        local c = card(pFarm, "Coleta de drops")
+        toggleP(c, "Pegar drops", "Depois de cada abate", "Loot.Enabled")
+        sliderP(c, "Raio de coleta", nil, "Loot.Radius", 5, 200, 5, " st")
+        listInputP(c, "Nomes de drop", "Aprenda em Aprender > Analisar drops", "Loot.Names", "ex.: Coin", rebuildLootSet)
+        toggleP(c, "Usar toque direto", "firetouchinterest (mais arriscado)", "Loot.UseTouch")
+    end
+    do
+        local c = card(pFarm, "Floor")
+        toggleP(c, "Subir de floor sozinho", "Quando atingir o nivel abaixo", "Floor.AutoEnabled")
+        sliderP(c, "Nivel para subir", "0 = nunca", "Floor.MinLevel", 0, 300, 1)
+        button(c, "Gravar portal (fique em cima)", recordPortal, "plain")
+        button(c, "Subir floor agora", function() manualTask(floorUp) end)
+    end
+
+    ---------------- Aba Quest ----------------
+    local pQuest = newTab("Quest", "!")
+    do
+        local c = card(pQuest, "Quest automatica")
+        toggleP(c, "Fazer quests sozinho", nil, "Quest.Enabled")
+        toggleP(c, "Achar o quadro sozinho", "Prompt com 'quest' ou setas douradas", "Quest.AutoBoard")
+        toggleP(c, "Bater em outros mobs", "Quando o mob da quest nao esta por perto", "Farm.FarmOthersWhenNoQuestMob")
+        sliderP(c, "Busca do mob da quest", "Distancia maxima para ir atras", "Farm.QuestSearchDistance", 100, 5000, 50, " st")
+        sliderP(c, "Espera entre visitas ao quadro", nil, "Quest.BoardCooldown", 5, 120, 1, " s")
+        sliderP(c, "Abates por quest (reserva)", "So se a tela nao mostrar o progresso. 0 = desliga", "Quest.KillsPerCycle", 0, 100, 1)
+        info(c, function()
+            return ("Lido na tela: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
+                bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
+        end)
+        button(c, "Ir ao quadro agora", function() manualTask(function(alive) visitQuestBoard("accept", alive) end) end)
+        button(c, "Gravar NPC de quest mais proximo", recordQuestNpc, "plain")
+    end
+
+    ---------------- Aba Combate ----------------
+    local pCombat = newTab("Combate", "x")
+    do
+        local c = card(pCombat, "Ataque")
+        dropdownP(c, "Modo de ataque", "Auto testa e troca sozinho", "Farm.AttackMode",
+            { "Auto", "Button", "Action", "Tool", "Click" }, { "Auto", "Botao Attack", "Acao (CAS)", "Tool", "Clique" })
+        toggleP(c, "Aprender remote sozinho", "Grava o remote do botao Attack na 1a luta", "Farm.AutoLearnAttack")
+        delaySlider(c, "Intervalo entre golpes", "Media; varia sozinho", CONFIG.Farm.AttackDelay, 0.12, 2, 0.01, " s")
+        sliderP(c, "Alcance de ataque", nil, "Farm.AttackRange", 3, 40, 1, " st")
+        sliderP(c, "Trocar metodo sem dano apos", nil, "Farm.NoDamageTimeout", 3, 30, 1, " s")
+        info(c, function()
+            local failed = {}
+            for m in pairs(State.attackFailed) do table.insert(failed, m) end
+            return ("Usando: %s   Sem dano: %s"):format(State.attackUsed, #failed > 0 and table.concat(failed, ", ") or "-")
+        end)
+        button(c, "Resetar metodos de ataque", function() table.clear(State.attackFailed); State.autoLearnTried = false end, "plain")
+    end
+    do
+        local c = card(pCombat, "Arma")
+        toggleP(c, "Equipar arma sozinho", "Tool da mochila ou botao Equip/Unsheathe", "Farm.AutoEquip")
+        input(c, "Nome da arma", "Vazio = a primeira", function() return CONFIG.Farm.WeaponName or "" end,
+            function(t) CONFIG.Farm.WeaponName = (t ~= "" and t) or nil end, "ex.: Rapier")
+    end
+    do
+        local c = card(pCombat, "Skills")
+        toggleP(c, "Usar skills", nil, "Skills.Enabled")
+        listInputP(c, "Teclas das skills", "Ex.: Q, E, R", "Skills.Keys", "Q, E")
+        delaySlider(c, "Tempo entre skills", "Media; varia sozinho", CONFIG.Skills.Cooldown, 1, 60, 0.5, " s")
+        info(c, function()
+            local parts = {}
+            for i = 1, 4 do table.insert(parts, ("S%d %s"):format(i, Remotes.has("Skill" .. i) and "ok" or "-")) end
+            return "Skills gravadas: " .. table.concat(parts, "  ")
+        end)
+    end
+
+    ---------------- Aba Movimento ----------------
+    local pMove = newTab("Movimento", "~")
+    do
+        local c = card(pMove, "Ir ate o mob")
+        dropdownP(c, "Como ir", nil, "Farm.MoveMode", { "Fly", "Walk" }, { "Voar", "Andar" })
+        sliderP(c, "Velocidade do voo", "Andar normal = 16", "Farm.FlySpeed", 16, 150, 1, " st/s")
+        sliderP(c, "Distancia do mob", nil, "Farm.FlyDistance", 1, 15, 0.5, " st")
+        sliderP(c, "Altura sobre o mob", nil, "Farm.FlyHeight", -5, 15, 0.5, " st")
+    end
+    do
+        local c = card(pMove, "Velocidade e montaria")
+        sliderP(c, "Multiplicador de corrida", "1 = desligado", "Move.SpeedMultiplier", 1, 2, 0.05, "x")
+        info(c, function() return ("Reversoes do jogo no ultimo minuto: %d"):format(#Speed.reverts) end)
+        button(c, "Testar se o jogo reverte (5 s)", speedTest, "plain")
+        toggleP(c, "Montar ao iniciar", "Precisa do Mount gravado", "Move.AutoMount")
+    end
+
+    ---------------- Aba Extras ----------------
+    local pExtra = newTab("Extras", "*")
+    do
+        local c = card(pExtra, "Rolls (Race, Lineage, Blessing)")
+        for _, kind in ipairs({ "Race", "Lineage", "Blessing" }) do
+            listInputP(c, "Parar em " .. kind, nil, "Roll.Targets." .. kind, "ex.: Demon")
+            local b = button(c, "", function()
+                if State.rolling[kind] then State.rolling[kind] = false else rollLoop(kind) end
+            end)
+            table.insert(updaters, function()
+                b.Text = (State.rolling[kind] and "Parar " or "Rolar ") .. kind .. "  (" .. bindingLine("Roll" .. kind) .. ")"
+            end)
+        end
+        sliderP(c, "Maximo de spins por rodada", "Spins custam recurso", "Roll.MaxSpins", 1, 200, 1)
+    end
+    do
+        local c = card(pExtra, "Codigos")
+        info(c, function()
+            local pending = 0
+            for _, code in ipairs(CODES) do if not CONFIG.Codes.Redeemed[code] then pending += 1 end end
+            return ("%d na lista, %d pendentes. Remote: %s"):format(#CODES, pending, bindingLine("RedeemCode"))
+        end)
+        local b = button(c, "", function() if State.redeeming then State.redeeming = false else redeemAll() end end)
+        table.insert(updaters, function() b.Text = State.redeeming and "Parar resgate" or "Resgatar codigos pendentes" end)
+        button(c, "Esquecer codigos ja tentados", function() CONFIG.Codes.Redeemed = {}; markDirty() end, "plain")
+    end
+    do
+        local c = card(pExtra, "Crafting")
+        sliderP(c, "Repeticoes", nil, "Craft.Count", 1, 200, 1)
+        local b = button(c, "", function() if State.crafting then State.crafting = false else craftLoop() end end)
+        table.insert(updaters, function() b.Text = (State.crafting and "Parar craft" or "Repetir craft gravado") end)
+    end
+    do
+        local c = card(pExtra, "ESP")
+        toggleP(c, "Mobs", nil, "ESP.Mobs")
+        toggleP(c, "Bosses", nil, "ESP.Bosses")
+        toggleP(c, "Drops", nil, "ESP.Loot")
+        sliderP(c, "Distancia do ESP", nil, "ESP.MaxDistance", 50, 3000, 50, " st")
+        sliderP(c, "Vida minima de boss", "Acima disso conta como boss", "ESP.BossHealth", 500, 100000, 500)
+    end
+
+    ---------------- Aba Aprender ----------------
+    local pLearn = newTab("Aprender", "?")
+    local logList, candList, candTitle
+    do
+        local c = card(pLearn, "Gravar remotes")
+        toggle(c, "Spy de remotes", "So ligue para gravar", function() return Learn.enabled end, function(v)
+            if v and not installSpy() then return end
+            Learn.enabled = v
+        end)
+        dropdown(c, "Funcao", nil, FEATURES, FEATURES, function() return FEATURES[Learn.selected] end, function(v)
+            Learn.selected = table.find(FEATURES, v) or 1
+            Learn.dirty = true
+        end)
+        info(c, function() return "Gravado: " .. bindingLine(FEATURES[Learn.selected]) end)
+        local arm = button(c, "", function()
+            if not Learn.enabled then notify("Ligue o spy primeiro."); return end
+            Learn.armed = { feature = FEATURES[Learn.selected], untilT = os.clock() + 15 }
+            notify("Faca a acao de " .. FEATURES[Learn.selected] .. " no jogo nos proximos 15 s.")
+        end)
+        table.insert(updaters, function()
+            local a = Learn.armed
+            if a and os.clock() > a.untilT then Learn.armed = nil; a = nil end
+            arm.Text = a and ("Gravando %s... %ds"):format(a.feature, math.ceil(a.untilT - os.clock())) or "Gravar proxima chamada (15 s)"
+        end)
+        button(c, "Apagar o gravado desta funcao", function()
+            CONFIG.Bindings[FEATURES[Learn.selected]] = nil
+            markDirty()
+        end, "danger")
+    end
+    do
+        local c = card(pLearn, "Chamadas recentes")
+        local l = text(c, "Toque = ligar a funcao acima. Botao direito = argumentos no F9. [ruido] = dispara sozinho.", 11, C.dim)
+        l.Size = UDim2.new(1, 0, 0, 28)
+        l.LayoutOrder = nextIn(c)
+        logList = Instance.new("Frame")
+        logList.Size = UDim2.new(1, 0, 0, 0)
+        logList.AutomaticSize = Enum.AutomaticSize.Y
+        logList.BackgroundTransparency = 1
+        logList.LayoutOrder = nextIn(c)
+        logList.Parent = c
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 3)
+        ll.Parent = logList
+    end
+    do
+        local c = card(pLearn, "Descoberta")
+        button(c, "Achar pasta de inimigos", findEnemyFolders, "plain")
+        button(c, "Analisar drops (mate um mob antes)", analyzeDrops, "plain")
+        button(c, "Escanear tudo (console F9)", scanAll, "plain")
+        candTitle = text(c, "", 12, C.dim)
+        candTitle.Size = UDim2.new(1, 0, 0, 0)
+        candTitle.AutomaticSize = Enum.AutomaticSize.Y
+        candTitle.LayoutOrder = nextIn(c)
+        candList = Instance.new("Frame")
+        candList.Size = UDim2.new(1, 0, 0, 0)
+        candList.AutomaticSize = Enum.AutomaticSize.Y
+        candList.BackgroundTransparency = 1
+        candList.LayoutOrder = nextIn(c)
+        candList.Parent = c
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 3)
+        ll.Parent = candList
+    end
+
+    local function smallButton(parent, str, color)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 24)
+        b.BackgroundColor3 = color
+        b.Font = Enum.Font.Code
+        b.TextSize = 11
+        b.TextColor3 = C.text
+        b.TextXAlignment = Enum.TextXAlignment.Left
+        b.TextTruncate = Enum.TextTruncate.AtEnd
+        b.Text = "  " .. str
+        b.Parent = parent
+        corner(b, 6)
+        return b
+    end
+
+    local function refreshLearnLists()
+        for _, ch in ipairs(logList:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+        for i, e in ipairs(Learn.entries) do
+            if i > 25 then break end
+            local str = ("%s %s %s (%d args)%s%s"):format(e.time, e.method == "InvokeServer" and "Invoke" or "Fire",
+                Codec.pathString(e.path), e.n, e.count > 1 and (" x" .. e.count) or "", e.noisy and " [ruido]" or "")
+            local b = smallButton(logList, str, e.noisy and C.off or C.item)
+            b.MouseButton1Click:Connect(function() bindEntry(e, FEATURES[Learn.selected]) end)
+            b.MouseButton2Click:Connect(function()
+                print(("[Ascendia Hub] %s %s"):format(Codec.pathString(e.path), e.method))
+                for a = 1, e.n do
+                    local ok, json = pcall(HttpService.JSONEncode, HttpService, e.raw[a])
+                    local okH, hint = pcall(HttpService.JSONEncode, HttpService, e.hints[a])
+                    print(("  arg%d = %s   dica: %s"):format(a, ok and json or "?", (e.hints[a] and okH) and hint or "-"))
+                end
+            end)
+        end
+        for _, ch in ipairs(candList:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+        candTitle.Text = Discovery.title
+        for _, cand in ipairs(Discovery.candidates) do
+            local b = smallButton(candList, cand.text, C.item)
+            b.MouseButton1Click:Connect(cand.apply)
+        end
+    end
+
+    ---------------- Aba Config ----------------
+    local pCfg = newTab("Config", "=")
+    local profileList
+    local refreshProfiles
+    do
+        local c = card(pCfg, "Perfis")
+        info(c, function()
+            if not canSave then return "Seu executor nao tem writefile: os perfis NAO serao salvos." end
+            return "Perfil atual: " .. CONFIG.Profile .. (configDirty and "  (salvando...)" or "  (salvo)")
+        end)
+        local pendingName = CONFIG.Profile
+        input(c, "Nome do perfil", nil, function() return pendingName end,
+            function(t) pendingName = cleanProfileName(t) end, "ex.: farm-slime")
+        button(c, "Salvar como este nome", function()
+            CONFIG.Profile = pendingName
+            if saveConfig() then notify("Perfil salvo: " .. CONFIG.Profile) end
+            refreshProfiles()
+        end)
+        button(c, "Carregar este nome", function()
+            local ok, why = loadProfile(pendingName)
+            notify(ok and ("Perfil carregado: " .. pendingName) or ("Nao carregou: " .. tostring(why)))
+            if ok then State.toasts = CONFIG.UI.Notifications; Learn.dirty = true end
+        end, "plain")
+        button(c, "Restaurar padroes (mantem o gravado)", function()
+            local keep, name = CONFIG.Bindings, CONFIG.Profile
+            resetInPlace(CONFIG, DEFAULT_CONFIG)
+            CONFIG.Bindings, CONFIG.Profile = keep, name
+            markDirty()
+            notify("Configuracoes voltaram ao padrao.")
+        end, "plain")
+        profileList = Instance.new("Frame")
+        profileList.Size = UDim2.new(1, 0, 0, 0)
+        profileList.AutomaticSize = Enum.AutomaticSize.Y
+        profileList.BackgroundTransparency = 1
+        profileList.LayoutOrder = nextIn(c)
+        profileList.Parent = c
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 3)
+        ll.Parent = profileList
+        refreshProfiles = function()
+            for _, ch in ipairs(profileList:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+            for _, name in ipairs(listProfiles()) do
+                local b = smallButton(profileList, "Perfil: " .. name .. "  (toque para carregar)", C.item)
+                b.MouseButton1Click:Connect(function()
+                    local ok, why = loadProfile(name)
+                    pendingName = name
+                    notify(ok and ("Perfil carregado: " .. name) or ("Nao carregou: " .. tostring(why)))
+                end)
+            end
+        end
+    end
+    do
+        local c = card(pCfg, "Atalhos")
+        keybind(c, "Liga/desliga farm", nil, "Keys.Toggle")
+        keybind(c, "Minimizar/abrir", nil, "Keys.Minimize")
+        keybind(c, "Panico (para tudo)", nil, "Keys.Panic")
+        keybind(c, "Descarregar hub", nil, "Keys.Unload")
+    end
+    do
+        local c = card(pCfg, "Comportamento humano")
+        slider(c, "Pausa longa a cada (de)", nil, function() return CONFIG.Human.BreakEveryMin / 60 end, function(v)
+            CONFIG.Human.BreakEveryMin = v * 60
+            CONFIG.Human.BreakEveryMax = math.max(CONFIG.Human.BreakEveryMax, CONFIG.Human.BreakEveryMin)
+        end, 1, 60, 1, " min")
+        slider(c, "Pausa longa a cada (ate)", nil, function() return CONFIG.Human.BreakEveryMax / 60 end, function(v)
+            CONFIG.Human.BreakEveryMax = math.max(v * 60, CONFIG.Human.BreakEveryMin)
+        end, 1, 90, 1, " min")
+        sliderP(c, "Duracao da pausa (de)", nil, "Human.BreakLengthMin", 5, 300, 5, " s")
+        slider(c, "Duracao da pausa (ate)", nil, function() return CONFIG.Human.BreakLengthMax end, function(v)
+            CONFIG.Human.BreakLengthMax = math.max(v, CONFIG.Human.BreakLengthMin)
+        end, 5, 600, 5, " s")
+        slider(c, "Chance de micro pausa", "Entre um mob e outro", function() return CONFIG.Human.MicroPause.chance * 100 end,
+            function(v) CONFIG.Human.MicroPause.chance = v / 100 end, 0, 50, 1, "%")
+    end
+    do
+        local c = card(pCfg, "Seguranca")
+        sliderP(c, "Parar de lutar com vida abaixo de", nil, "Safety.LowHealthPercent", 0, 90, 1, "%")
+        slider(c, "Voltar a lutar com vida em", nil, function() return CONFIG.Safety.ResumeHealthPercent end, function(v)
+            CONFIG.Safety.ResumeHealthPercent = math.max(v, CONFIG.Safety.LowHealthPercent)
+        end, 10, 100, 1, "%")
+        sliderP(c, "Pausar se jogador chegar a", "0 = desligado", "Safety.PlayerNearPause", 0, 300, 5, " st")
+        sliderP(c, "Limite de remotes por segundo", nil, "Safety.RemoteBudgetPerSec", 1, 20, 1)
+    end
+    do
+        local c = card(pCfg, "Interface")
+        sliderP(c, "Tamanho do hub", nil, "UI.Scale", 0.6, 1.5, 0.05, "x")
+        dropdownP(c, "Cor de destaque", nil, "UI.Accent", ACCENT_NAMES, ACCENT_NAMES)
+        toggle(c, "Notificacoes do Roblox", nil, function() return CONFIG.UI.Notifications end, function(v)
+            CONFIG.UI.Notifications = v
+            State.toasts = v
+        end)
+        toggleP(c, "Abrir ja minimizado", nil, "UI.StartMinimized")
+    end
+    local unloadBtn
+    do
+        local c = card(pCfg, "Gravacoes e hub")
+        info(c, function()
+            local lines = {}
+            for _, f in ipairs(FEATURES) do table.insert(lines, ("%s: %s"):format(f, bindingLine(f))) end
+            return table.concat(lines, "\n")
+        end)
+        button(c, "Apagar TODAS as gravacoes", function() CONFIG.Bindings = {}; markDirty(); Learn.dirty = true end, "danger")
+        unloadBtn = button(c, "Descarregar hub", function() end, "danger")
+        info(c, function() return table.concat(State.log, "\n") end)
+    end
+
+    selectTab("Inicio")
+    refreshProfiles()
+    State.toasts = CONFIG.UI.Notifications
+    if CONFIG.UI.StartMinimized then setMinimized(true) end
+
+    ------------------------------------------------------------------------------------------------
+    -- Ciclo de vida
+    ------------------------------------------------------------------------------------------------
+    local function unload()
+        if not State.running then return end
+        State.running = false
+        State.farming = false
+        State.redeeming, State.crafting, State.manual = false, false, false
+        for k in pairs(State.rolling) do State.rolling[k] = false end
+        Learn.enabled = false
+        stopTween()
+        flyStop()
+        if configDirty then saveConfig() end
+        if Learn.hooked and Learn.oldNamecall and type(hookmetamethod) == "function" then
+            -- O hook fica inerte (Learn.enabled=false) mesmo se a restauracao falhar.
+            pcall(hookmetamethod, game, "__namecall", Learn.oldNamecall)
+        end
+        for _, c in ipairs(State.connections) do pcall(function() c:Disconnect() end) end
+        table.clear(State.connections)
+        local _, hum, root = getCharacter()
+        if hum and root then
+            hum:MoveTo(root.Position)
+            if Speed.lastSet and Speed.base and math.abs(hum.WalkSpeed - Speed.lastSet) < 0.01 then hum.WalkSpeed = Speed.base end
+        end
+        if gui then gui:Destroy() end
+        env.__AscendiaHub = nil
+        print("[Ascendia Hub] Descarregado.")
+    end
+    connect(unloadBtn.MouseButton1Click, unload)
+
+    local function keyFromName(name)
+        local ok, key = pcall(function() return Enum.KeyCode[name] end)
+        return ok and key or nil
+    end
+
+    connect(UserInputService.InputBegan, function(inputObj, processed)
+        if capturingKey and inputObj.UserInputType == Enum.UserInputType.Keyboard then
+            if inputObj.KeyCode ~= Enum.KeyCode.Escape then
+                setPath(capturingKey.path, inputObj.KeyCode.Name)
+            end
+            capturingKey = nil
+            return
+        end
+        if processed then return end
+        local k = CONFIG.Keys
+        local code = inputObj.KeyCode
+        if code == keyFromName(k.Toggle) then
+            setFarming(not State.farming)
+        elseif code == keyFromName(k.Minimize) then
+            setMinimized(window.Visible)
+        elseif code == keyFromName(k.Panic) then
+            panic()
+        elseif code == keyFromName(k.Unload) then
+            unload()
+        end
+    end)
+
+    connect(RunService.Heartbeat, function(dt)
+        local ok, err = pcall(flyStep, dt)
+        if not ok then warnOnce("fly", "Erro no voo: " .. tostring(err)); flyStop() end
+    end)
+
+    -- Anti-AFK: responde ao Idled do proprio Roblox (dispara apos ~20 min sem entrada).
+    connect(LocalPlayer.Idled, function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+
+    connect(LocalPlayer.CharacterAdded, function()
+        stopTween()
+        flyStop()
+        State.mountedChar = nil
+    end)
+
+    -- Atualizacao da UI e tarefas leves, no nosso proprio thread.
+    local function uiTick()
+        uiScale.Scale = CONFIG.UI.Scale
+        local a = accent()
+        for _, pair in ipairs(accentParts) do
+            if pair[1].Parent then pair[1][pair[2]] = a end
+        end
+        for _, fn in ipairs(updaters) do
+            local ok, err = pcall(fn)
+            if not ok then warnOnce("ui" .. tostring(err), "Erro na UI: " .. tostring(err)) end
+        end
         if Learn.dirty then
             Learn.dirty = false
             refreshLearnLists()
         end
-        speedTick()
-        if os.clock() - lastEsp > 0.4 then
-            lastEsp = os.clock()
-            if CONFIG.ESP.Mobs or CONFIG.ESP.Bosses or CONFIG.ESP.Loot then
-                pcall(espTick)
-            elseif next(ESP.objects) then
-                for inst in pairs(ESP.objects) do espClear(inst) end
-            end
-        end
-        if configDirty and os.clock() - lastSave > 3 then
-            lastSave = os.clock()
-            saveConfig()
-        end
-        task.wait(0.25)
     end
-end)
 
-env.__AscendiaHub = { Unload = unload, Config = CONFIG, State = State, Learn = Learn }
+    task.spawn(function()
+        local lastEsp, lastSave = 0, os.clock()
+        while State.running do
+            uiTick()
+            speedTick()
+            if os.clock() - lastEsp > 0.4 then
+                lastEsp = os.clock()
+                if CONFIG.ESP.Mobs or CONFIG.ESP.Bosses or CONFIG.ESP.Loot then
+                    pcall(espTick)
+                elseif next(ESP.objects) then
+                    for inst in pairs(ESP.objects) do espClear(inst) end
+                end
+            end
+            if configDirty and os.clock() - lastSave > 3 then
+                lastSave = os.clock()
+                saveConfig()
+            end
+            task.wait(0.25)
+        end
+    end)
 
-if not table.find(CONFIG.PlaceIds, game.PlaceId) then
-    warn(("[Ascendia Hub] PlaceId %d nao esta em PlaceIds. Confira se esta no jogo certo."):format(game.PlaceId))
+    env.__AscendiaHub = {
+        Unload = unload, Config = CONFIG, State = State, Learn = Learn,
+        -- usados pelos testes de simulacao (fora do jogo)
+        _test = { registry = registry, window = window, bubble = bubble, setMinimized = setMinimized, uiTick = uiTick,
+            panic = panic, setFarming = setFarming, QuestMachine = QuestMachine, tabs = tabs, tabButtons = tabButtons,
+            minBtn = minBtn },
+    }
+
+    if not table.find(CONFIG.PlaceIds, game.PlaceId) then
+        warn(("[Ascendia Hub] PlaceId %d nao esta em PlaceIds. Confira se esta no jogo certo."):format(game.PlaceId))
+    end
+
+    notify("Ascendia Hub v4 carregado. Aperte INICIAR FARM.")
+    task.spawn(farmLoop)
 end
 
-notify("Carregado. Aba Aprender: grave os remotes antes de ligar as funcoes.")
-task.spawn(farmLoop)
+runHub()
