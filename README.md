@@ -1,4 +1,4 @@
-# Ascendia Hub v6 (Ascendia Online, Roblox)
+# Ascendia Hub v7 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,15 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v7 (M1 não batia)
+
+- **Bug achado:** a janela do hub fica no **centro da tela**, e o clique M1 de reserva clicava justamente no centro. Com o hub aberto, o clique caía em cima da janela e o jogo ignorava. Agora o M1 escolhe um ponto da tela **sem nenhuma interface** (nem o hub, nem botões do jogo).
+- **Mais caminhos de M1:** clique pelo VirtualInputManager nesse ponto livre e, se o executor tiver, `mouse1click`/`mouse1press` com `mousemoveabs`. A ordem no modo Auto é: sistema do jogo, botão Attack (só existe no celular), clique M1, mouse1click, remote gravado, ação, Tool. Um método que dá erro ou passa 6 s sem tirar vida é pulado.
+- **Posição de ataque "Auto":** fica em cima só quando o golpe do jogo alcança de cima (gancho do hitbox ativo). Sem isso, bate **de lado, no chão**, como a v4, já desde o primeiro golpe.
+- **Dano medido de verdade:** além do `Humanoid.Health`, lê atributos de vida do mob (`Health`, `HP`, `CurrentHealth`), se o jogo usar.
+- **Diagnóstico na aba Combate:** mostra o método em uso, quantos golpes cada método mandou e quantos tiraram vida, o último dano, onde a vida foi lida, o status dos sistemas do jogo, o ponto do clique M1 e o último erro. Tem um botão **Copiar diagnóstico**.
+- Simulação: novo teste de **PC sem botão Attack e sem os módulos do jogo**, com o hub aberto no meio da tela. O M1 acertou 45 vezes e matou 15 mobs em 1 minuto, e nenhum clique caiu no hub. **88 de 88 testes passaram em 12 execuções.**
 
 ## Novidades da v6 (correção do teste da v5 no jogo)
 

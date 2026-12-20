@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v6 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v7 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 6,
+    Version = 7,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -43,6 +43,7 @@ local DEFAULT_CONFIG = {
         AdaptiveHeight = true, -- sem dano desce, levando dano sobe; lembra a melhor altura de cada tipo de mob
         FlyHeightMin = 3, FlyHeightMax = 14,
         LookDown = false,  -- inclina o corpo para o mob (na v5 deitava o personagem e o golpe errava: desligado)
+        Position = "Auto",   -- "Auto" (em cima so com o gancho do golpe ativo; senao de lado) | "Above" | "Side"
         SideFallback = true, -- sem dano mesmo na altura minima: bate de lado, no chao (como a v4)
         SideDistance = 4,
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
@@ -201,6 +202,7 @@ local State = {
     mountedChar = nil,
     log = {}, -- mensagens curtas para a UI
     attackFailed = {},     -- [metodo] = true quando nao tirou vida
+    atkStats = {},         -- [metodo] = { sent, hits } para o diagnostico
     attackUsed = "?",      -- ultimo metodo de ataque usado (para a UI)
     autoLearnTried = false,
     autoLearned = false,   -- binding Attack veio do auto-aprendizado
@@ -516,6 +518,7 @@ local function loadProfile(name)
     if not isfile(path) then return false, "perfil nao existe" end
     local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
     if not ok or type(data) ~= "table" then return false, "arquivo invalido" end
+    if data.Version == 6 then data.Version = 7 end -- v6 -> v7: so campos novos
     if data.Version == 4 or data.Version == 5 then
         -- v4/v5 -> v6: mantem gravacoes e ajustes; volta voo, inclinacao e velocidade medida para os padroes novos
         -- (a medicao da v5 pode ter sido feita com golpes que nao acertavam)
@@ -523,7 +526,7 @@ local function loadProfile(name)
             data.Farm.FlyHeight, data.Farm.FlyDistance, data.Farm.LookDown, data.Farm.CalibratedInterval = nil, nil, nil, nil
         end
         if data.Version == 4 and type(data.Safety) == "table" then data.Safety.RemoteBudgetPerSec = nil end
-        data.Version = DEFAULT_CONFIG.Version
+        data.Version = 7
     end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
@@ -1364,13 +1367,66 @@ end
 ------------------------------------------------------------------------------------------------
 -- Entrada simulada
 ------------------------------------------------------------------------------------------------
-local function clickCenter()
+-- Ponto da tela para o M1 que NAO cai em cima de interface (o hub fica no centro da tela: clicar
+-- no centro com o hub aberto acertava a janela do hub e o jogo ignorava o clique).
+State.hubFrames = {} -- janela e bolinha do hub (preenchido pela interface)
+local function guiCovers(f, x, y)
+    if not f or not f.Parent or not f.Visible then return false end
+    local p, sz = f.AbsolutePosition, f.AbsoluteSize
+    return x >= p.X - 8 and x <= p.X + sz.X + 8 and y >= p.Y - 8 and y <= p.Y + sz.Y + 8
+end
+local CLICK_SPOTS = { { 0.5, 0.5 }, { 0.5, 0.38 }, { 0.62, 0.5 }, { 0.38, 0.5 }, { 0.5, 0.65 }, { 0.75, 0.4 },
+    { 0.25, 0.4 }, { 0.82, 0.62 }, { 0.18, 0.62 } }
+local function freeClickPoint()
     local vp = workspace.CurrentCamera.ViewportSize
-    local x = vp.X / 2 + rng:NextInteger(-12, 12)
-    local y = vp.Y / 2 + rng:NextInteger(-12, 12)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    for _, c in ipairs(CLICK_SPOTS) do
+        local x, y = vp.X * c[1], vp.Y * c[2]
+        local blocked = false
+        for _, f in ipairs(State.hubFrames) do
+            if guiCovers(f, x, y) then blocked = true; break end
+        end
+        if not blocked and pg then
+            local ok, objs = pcall(function() return pg:GetGuiObjectsAtPosition(x, y) end)
+            if ok and type(objs) == "table" then
+                for _, o in ipairs(objs) do
+                    if o.Visible and (o:IsA("GuiButton") or o.Active) then blocked = true; break end
+                end
+            end
+        end
+        if not blocked then
+            State.clickSpot = ("%.0f,%.0f"):format(x, y)
+            return x, y
+        end
+    end
+    State.clickSpot = "nenhum livre"
+    return nil
+end
+
+-- M1 por VirtualInputManager num ponto livre. Retorna false se nao achou ponto livre.
+local function clickCenter()
+    local x, y = freeClickPoint()
+    if not x then return false end
+    x, y = x + rng:NextInteger(-6, 6), y + rng:NextInteger(-6, 6)
+    pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end)
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
     task.wait(rng:NextNumber(0.03, 0.07))
     VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    return true
+end
+
+-- M1 pelas funcoes de mouse do executor (mousemoveabs + mouse1click), no mesmo ponto livre.
+local function mouseClick()
+    if type(mouse1click) ~= "function" and type(mouse1press) ~= "function" then return false end
+    local x, y = freeClickPoint()
+    if not x then return false end
+    if type(mousemoveabs) == "function" then pcall(mousemoveabs, x, y) end
+    if type(mouse1click) == "function" then
+        pcall(mouse1click)
+    else
+        pcall(mouse1press); task.wait(rng:NextNumber(0.03, 0.07)); pcall(mouse1release)
+    end
+    return true
 end
 
 local function pressKey(keyName)
@@ -1641,7 +1697,11 @@ function Native.attack(char)
         return "equip"
     end
     local ok, err = pcall(Native.Weapon.Use)
-    if not ok then warnOnce("nativeuse", "WeaponController.Use falhou: " .. tostring(err)) end
+    if not ok then
+        Native.lastError = tostring(err)
+        State.attackFailed.Native = true -- erro de chamada: nao adianta insistir neste metodo
+        warnOnce("nativeuse", "Ataque do jogo deu erro (" .. tostring(err) .. "); usando o clique M1.")
+    end
     return ok and "use" or "erro"
 end
 
@@ -1775,7 +1835,7 @@ function Native.spawnPoints(mob)
 end
 
 -- Ordem do modo Auto. Metodos que nao tiraram vida (State.attackFailed) sao pulados.
-local ATTACK_ORDER = { "Native", "Remote", "Button", "Action", "Tool", "Click" }
+local ATTACK_ORDER = { "Native", "Button", "Click", "Mouse", "Remote", "Action", "Tool" } -- Button so existe no celular
 
 local function attackMethodAvailable(method, char)
     if method == "Native" then return Native.usable() end
@@ -1783,6 +1843,7 @@ local function attackMethodAvailable(method, char)
     if method == "Button" then return getAttackButton() ~= nil end
     if method == "Action" then return findAttackAction() ~= nil end
     if method == "Tool" then return getWeapon(char) ~= nil end
+    if method == "Mouse" then return type(mouse1click) == "function" or type(mouse1press) == "function" end
     return method == "Click"
 end
 
@@ -1816,9 +1877,14 @@ local function attackOnce(char, model)
     elseif method == "Tool" then
         local tool = getWeapon(char)
         if tool then tool:Activate() end
+    elseif method == "Mouse" then
+        if not mouseClick() then State.attackUsed = "Mouse/sem ponto livre" end
     else
-        clickCenter()
+        if not clickCenter() then State.attackUsed = "Click/sem ponto livre" end
     end
+    local st = State.atkStats[method]
+    if not st then st = { sent = 0, hits = 0 }; State.atkStats[method] = st end
+    st.sent += 1
     return method
 end
 
@@ -2354,13 +2420,33 @@ local function heightFor(base)
     return math.clamp(State.heightFor[base] or f.FlyHeight, f.FlyHeightMin, math.max(f.FlyHeightMin, f.FlyHeightMax))
 end
 
+-- Vida do mob: atributo de vida se o jogo usar (Health/HP/CurrentHealth), senao o Humanoid.
+local HP_ATTRS = { "Health", "HP", "CurrentHealth", "Hp" }
+local function mobHealth(model, hum)
+    for _, a in ipairs(HP_ATTRS) do
+        local v = model:GetAttribute(a)
+        if type(v) == "number" then return v, "atributo " .. a end
+    end
+    return hum.Health, "Humanoid.Health"
+end
+
+-- Posicao de ataque: em cima so faz sentido se o golpe alcanca de cima (gancho ativo) ou se o usuario quer.
+local function wantSide()
+    local p = CONFIG.Farm.Position
+    if p == "Side" then return true end
+    if p == "Above" then return false end
+    return not (Native.usable() and Native.hooked ~= nil and CONFIG.Native.ReachHook
+        and not State.attackFailed.Native)
+end
+
 local function fightTarget(model, mobHum, mobRoot, maxDist)
     State.status = "Indo ate " .. model.Name
     local f = CONFIG.Farm
     local base = mobType(model)
     local t0 = os.clock()
     local damaged = false            -- tiramos vida deste mob?
-    local lastHealth = mobHum.Health
+    local lastHealth, hpSource = mobHealth(model, mobHum)
+    State.hpSource = hpSource
     local methodStart, currentMethod = nil, nil
     local hitSinceMethod = false     -- tiramos vida desde que o metodo atual comecou?
     local lastSwing = nil            -- hora do ultimo golpe (para a calibracao)
@@ -2370,14 +2456,20 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
     local hurtHere = false           -- levou dano nesta luta: nao desce mais (evita subir/descer sem fim)
     Fly.height = heightFor(base)
     -- lado lembrado por 2 min; depois tenta de cima de novo (a altura boa pode ter mudado)
-    Fly.side = f.SideFallback and State.sideFor[base] ~= nil and os.clock() - State.sideFor[base] < 120
+    Fly.side = wantSide() or (f.SideFallback and State.sideFor[base] ~= nil and os.clock() - State.sideFor[base] < 120)
     State.target = model
     while farmAlive() do
         local char, hum, root = getCharacter()
         if not char then return end
-        local lost = lastHealth - mobHum.Health
+        local hpNow = mobHealth(model, mobHum)
+        local lost = lastHealth - hpNow
         if lost > 0.01 then damaged, hitSinceMethod = true, true; lastLowerAdapt = os.clock() end
-        lastHealth = mobHum.Health
+        lastHealth = hpNow
+        if lost > 0.01 and currentMethod then
+            local st = State.atkStats[currentMethod]
+            if st then st.hits += 1; st.lastHit = os.clock() end
+            State.lastHitAt = os.clock()
+        end
         -- levamos dano parado em cima do mob: sobe (no maximo a cada 1,5 s)
         local inFlyAttack = f.MoveMode == "Fly" and (mobRoot.Position - root.Position).Magnitude <= attackRange()
         if hum.Health < myLast - 0.01 and inFlyAttack and not Fly.side and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
@@ -2387,7 +2479,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             State.heightFor[base] = Fly.height
         end
         myLast = hum.Health
-        if mobHum.Health <= 0 or not model.Parent or not mobRoot.Parent then
+        if mobHum.Health <= 0 or hpNow <= 0 or not model.Parent or not mobRoot.Parent then
             if damaged then -- so conta abate se o mob perdeu vida enquanto lutavamos
                 State.kills += 1
                 State.killsSinceQuest += 1
@@ -2438,7 +2530,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 notify("Ataque por " .. method .. " nao tirou vida; trocando de metodo.")
                 currentMethod = nil
                 Fly.height = heightFor(base)
-                Fly.side = false -- metodo novo: volta a tentar de cima
+                Fly.side = wantSide() -- metodo novo: volta a posicao padrao
                 State.sideFor[base] = nil
             end
             useSkills(model)
@@ -3390,7 +3482,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(46, 22)
     subtitle.Size = UDim2.new(0, 300, 0, 14)
     table.insert(updaters, function()
-        subtitle.Text = ("v6  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v7  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -3449,6 +3541,7 @@ local function runHub()
     bubble.AutoButtonColor = false
     bubble.Visible = false
     bubble.Parent = gui
+    State.hubFrames = { window, bubble } -- o M1 nunca clica em cima do hub
     corner(bubble, 27)
     paintAccent(bubble, "BackgroundColor3")
     local bubbleRing = stroke(bubble, C.off, 3)
@@ -3976,9 +4069,39 @@ local function runHub()
     ---------------- Aba Combate ----------------
     local pCombat = newTab("Combate", "x")
     do
+        local c = card(pCombat, "Diagnostico do ataque (mande print disto)")
+        local function diagText()
+            local lines = {}
+            table.insert(lines, ("Metodo agora: %s   Posicao: %s"):format(State.attackUsed,
+                Fly.side and "de lado (chao)" or ("em cima " .. tostring(rawget(Fly, "height") or ""))))
+            for _, m in ipairs(ATTACK_ORDER) do
+                local st = State.atkStats[m]
+                if st then
+                    table.insert(lines, ("  %s: %d golpes, %d com dano%s"):format(m, st.sent, st.hits,
+                        State.attackFailed[m] and "  [sem dano -> pulado]" or ""))
+                end
+            end
+            if #lines == 1 then table.insert(lines, "  (ligue o farm e chegue num mob)") end
+            table.insert(lines, ("Ultimo dano: %s   Vida lida em: %s"):format(
+                State.lastHitAt and ("%ds atras"):format(math.floor(os.clock() - State.lastHitAt)) or "nunca",
+                State.hpSource or "-"))
+            table.insert(lines, ("Jogo: %s   Gancho: %s"):format(Native.status, Native.hooked and "sim" or "nao"))
+            table.insert(lines, ("Clique M1 em: %s   mouse1click: %s   Erro: %s"):format(State.clickSpot or "-",
+                type(mouse1click) == "function" and "sim" or "nao", Native.lastError or "-"))
+            return table.concat(lines, "\n")
+        end
+        info(c, diagText, 12)
+        button(c, "Copiar diagnostico", function()
+            if type(setclipboard) == "function" then pcall(setclipboard, diagText()); notify("Diagnostico copiado.")
+            else notify("Executor sem setclipboard: mande um print.") end
+        end, "plain")
+        button(c, "Zerar contadores", function() table.clear(State.atkStats); State.lastHitAt = nil end, "plain")
+    end
+    do
         local c = card(pCombat, "Ataque")
         dropdownP(c, "Modo de ataque", "Auto testa e troca sozinho", "Farm.AttackMode",
-            { "Auto", "Native", "Button", "Action", "Tool", "Click" }, { "Auto", "Sistema do jogo", "Botao Attack", "Acao (CAS)", "Tool", "Clique" })
+            { "Auto", "Native", "Click", "Mouse", "Button", "Action", "Tool" },
+            { "Auto", "Sistema do jogo", "M1 (clique)", "M1 (mouse1click)", "Botao Attack", "Acao (CAS)", "Tool" })
         toggleP(c, "Aprender remote sozinho", "Grava o remote do botao Attack na 1a luta", "Farm.AutoLearnAttack")
         dropdownP(c, "Velocidade de ataque", "Auto mede o maximo que o servidor aceita", "Farm.AttackSpeed",
             { "Auto", "Fast", "Normal" }, { "Auto (medir)", "Rapido", "Normal" })
@@ -4038,6 +4161,8 @@ local function runHub()
         toggleP(c, "Altura automatica", "Sem dano desce; levando dano sobe", "Farm.AdaptiveHeight")
         sliderP(c, "Altura minima", nil, "Farm.FlyHeightMin", 0, 10, 0.5, " st")
         sliderP(c, "Altura maxima", nil, "Farm.FlyHeightMax", 5, 25, 0.5, " st")
+        dropdownP(c, "Posicao de ataque", "Auto: em cima so se o golpe alcanca de cima", "Farm.Position",
+            { "Auto", "Above", "Side" }, { "Auto", "Em cima", "De lado (v4)" })
         toggleP(c, "Bater de lado se de cima falhar", "Volta ao jeito da v4 sozinho", "Farm.SideFallback")
         sliderP(c, "Distancia de lado", nil, "Farm.SideDistance", 1, 10, 0.5, " st")
         toggleP(c, "Inclinar o corpo para o mob", "Na v5 isso deitava o personagem", "Farm.LookDown")
@@ -4461,7 +4586,7 @@ local function runHub()
         pcall(Native.installHook)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v6 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v7 carregado. Aperte INICIAR FARM.")
     task.spawn(farmLoop)
 end
 

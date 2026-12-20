@@ -159,6 +159,7 @@ CONFIG.Profile = "teste"
 
 -- 5) Ciclo completo pelo caminho da TELA (sem os sistemas do jogo): quest -> mobs da quest -> entregar
 CONFIG.Native.Enabled = false
+CONFIG.Farm.Position = "Above" -- mundo da tela: o botao Attack alcanca 8 st em qualquer direcao
 CONFIG.Human.BreakEveryMin, CONFIG.Human.BreakEveryMax = 99999, 99999
 CONFIG.Human.MicroPause.chance = 0
 CONFIG.Farm.AutoLearnAttack = false
@@ -219,7 +220,8 @@ runSim(30)
 local buttonFailedLogged = false
 for _, w in ipairs(SIM.logs) do if string.find(w, "Ataque por Button nao tirou vida", 1, true) then buttonFailedLogged = true end end
 check("sem dano pelo botao -> marca Button como falho", buttonFailedLogged)
-check("troca para Tool:Activate", (SIM.toolActivations or 0) > 0, tostring(SIM.toolActivations))
+check("troca para outro metodo (clique M1 ou Tool)", (SIM.toolActivations or 0) > 0 or (State.atkStats.Click and State.atkStats.Click.sent > 0),
+    tostring(SIM.toolActivations))
 SIM.buttonBroken = false
 T.setFarming(false)
 table.clear(State.attackFailed) -- o botao voltou a funcionar (como o botao 'Resetar metodos' da aba Combate)
@@ -294,6 +296,7 @@ check("modo leve desligado religa o 3D", SIM.render3d == true, tostring(SIM.rend
 
 CONFIG.Farm.SideFallback = true
 
+CONFIG.Farm.Position = "Auto"
 -- 7) Ciclo completo pelos SISTEMAS DO JOGO (WeaponController.Use + quests por pedido "Take")
 local N = T.Native
 check("achou os modulos do jogo: " .. N.status, N.ok and N.questsOk, N.status)
@@ -346,10 +349,38 @@ T.setFarming(true)
 runSim(60)
 T.setFarming(false)
 runSim(1)
-check(("sem gancho: passou a bater de lado e acertou %d vezes"):format(SIM.nativeHits - h0),
-    (State.sideFor.Slime ~= nil or State.sideFor.Direwolf ~= nil) and SIM.nativeHits - h0 >= 6)
+check(("sem gancho: bate de lado e acertou %d vezes"):format(SIM.nativeHits - h0),
+    (T.Fly.side or State.sideFor.Slime ~= nil or State.sideFor.Direwolf ~= nil) and SIM.nativeHits - h0 >= 6)
 check("sem gancho: nao marcou o ataque do jogo como quebrado", State.attackFailed.Native == nil)
 CONFIG.Native.ReachHook = true
+
+-- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
+CONFIG.Native.Enabled = false
+attackBtn.Visible = false
+SIM.pcMode = true
+T.setMinimized(false)
+-- janela do hub no meio da tela (como no jogo real): 560x390 centralizada em 1280x720
+T.window.AbsolutePosition = Vector2.new(360, 165)
+T.window.AbsoluteSize = Vector2.new(560, 390)
+SIM.hubRect = { x = 360, y = 165, w = 560, h = 390 }
+table.clear(State.attackFailed)
+table.clear(State.atkStats)
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
+CONFIG.Farm.Position = "Auto"
+hum.Health = 100
+local k8 = WORLD.kills
+T.setFarming(true)
+runSim(60)
+T.setFarming(false)
+runSim(1)
+local cst = State.atkStats.Click or { sent = 0, hits = 0 }
+check(("PC: M1 pelo clique acertou %d vezes e matou %d mobs"):format(SIM.m1Hits, WORLD.kills - k8), SIM.m1Hits >= 10 and WORLD.kills - k8 >= 3)
+check(("PC: nenhum clique caiu em cima do hub (%d)"):format(SIM.clicksOnHub), SIM.clicksOnHub == 0)
+check(("PC: diagnostico conta golpes e acertos do clique (%d/%d)"):format(cst.sent, cst.hits), cst.sent > 0 and cst.hits > 0)
+check("PC: sem gancho, bate de lado", T.Fly.side == true)
+SIM.pcMode = false
+attackBtn.Visible = true
+CONFIG.Native.Enabled = true
 
 -- 6) Panico e descarregar
 T.setFarming(true)

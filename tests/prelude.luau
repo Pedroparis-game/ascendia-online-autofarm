@@ -316,7 +316,10 @@ INST[StarterGui].extra.SetCore = function() end
 INST[service("GuiService")].extra.GetGuiInset = function() return Vector2.new(0, 0) end
 INST[service("VirtualInputManager")].extra.SendMouseButtonEvent = function(_, x, y, b, down)
     table.insert(SIM.clicks, { x = x, y = y, down = down })
+    if #SIM.clicks > 200 then table.remove(SIM.clicks, 1) end
+    if down and SIM.onMouseDown then SIM.onMouseDown(x, y) end
 end
+INST[service("VirtualInputManager")].extra.SendMouseMoveEvent = function() end
 INST[service("VirtualInputManager")].extra.SendKeyEvent = function() end
 INST[service("VirtualUser")].extra.CaptureController = function() end
 INST[service("VirtualUser")].extra.ClickButton2 = function() end

@@ -401,6 +401,19 @@ local QA = folder("QuestAreas", RS)
 local wolfArea = folder("Direwolf", QA)
 local wp = Instance.new("Vector3Value"); wp.Value = Vector3.new(-120, 3, -60); wp.Parent = wolfArea
 
+-- M1 do PC: clique do mouse no mundo ataca (caixa na frente, cooldown); clique em cima de interface e ignorado.
+SIM.clicksOnHub, SIM.m1Hits = 0, 0
+SIM.onMouseDown = function(x, y)
+    if not SIM.pcMode then return end
+    local r = SIM.hubRect
+    if r and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h then SIM.clicksOnHub += 1 return end
+    if spear.Parent ~= char then return end
+    if SIM.lastAccepted and SIM.time - SIM.lastAccepted < SIM.attackCooldown then return end
+    SIM.lastAccepted = SIM.time
+    local targets = HitboxModule.Spawn(char, { debugDuration = 0.3, size = Vector3.new(6, 6, 6), offset = CFrame.new(0, 0, -3) })
+    if targets[1] then SIM.m1Hits += 1; WORLD.damageMob(targets[1]) end
+end
+
 local function runSim(seconds)
     local dt = 1 / 30
     local stop = SIM.time + seconds
