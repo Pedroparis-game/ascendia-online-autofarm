@@ -359,6 +359,8 @@ local Defs = {
     SlimeChores = { Name = "Slime Chores", Objective = { Kind = "Defeat", Mob = "Slime", Count = 5 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 100 } },
     EliteHunt = { Name = "Elite Hunt", Objective = { Kind = "Defeat", Mob = "Slime", Count = 1 }, Tier = "S", LevelRequirement = 50, Rewards = { XP = 9999 } },
     GatherHerbs = { Name = "Gather Herbs", Objective = { Kind = "Collect", Item = "Herb", Count = 1 }, Tier = "S", LevelRequirement = 1, Rewards = { XP = 9999 } },
+    -- quest de miniboss (so aparece em MinibossOffers da hora; nivel alto, que o jogo ignora para boss)
+    BossHunt = { Name = "Bramble Hunt", Miniboss = true, Objective = { Kind = "Defeat", Mob = "Bramble", Count = 1 }, Tier = "A", LevelRequirement = 40, Rewards = { XP = 800 } },
 }
 local QuestsMod = {
     Definitions = Defs, Floor = 1, MaxActive = 3, BoardReach = 12,
@@ -369,8 +371,15 @@ local QuestsMod = {
         return { "SlimeChores", "SlimePurge", "EliteHunt", "GatherHerbs", "SlimeSplatter", "WolfTrouble" }
     end,
     BoardModels = function() return { Forest = board } end,
+    MinibossHour = function(t) return math.floor(t / 3600) end,
+    MinibossOffers = function(_, boardId)
+        if boardId ~= "Forest" or not SIM.bossOffer then return {} end
+        return { "BossHunt" }
+    end,
 }
 module("Quests", Data, QuestsMod)
+module("Mobs", Data, { GetByName = function(n) if n == "Bramble" then return { miniboss = true } end return { name = n } end })
+WORLD.abandonLog, SIM.finishAllViolations = {}, 0
 WORLD.nativeTakeLog, SIM.nativeRefused, WORLD.nativeCompleted = {}, 0, 0
 local function promise(reply)
     return { andThen = function(self, ok) task.delay(0.3, function() ok(reply) end) return self end }
@@ -384,13 +393,28 @@ function Net:RegisterRequestEvent(name)
         local reply
         if (root.Position - boardPart.Position).Magnitude > QuestsMod.BoardReach then
             reply = { ok = false, message = "You must be at the quest board" }
+        elseif data.Action == "Abandon" then
+            local v = Active:FindFirstChild(data.Id)
+            if v then v:Destroy(); table.insert(WORLD.abandonLog, data.Id); reply = { ok = true }
+            else reply = { ok = false, message = "Not active" } end
         elseif data.Action ~= "Take" or not def or Active:FindFirstChild(data.Id) or occupied >= QuestsMod.MaxActive
-            or def.LevelRequirement > LevelV.Value then
+            or (def.LevelRequirement > LevelV.Value and not def.Miniboss) then
             reply = { ok = false, message = "Cannot take quest" }
         else
+            -- "terminar todas antes de voltar": pegar quest com outra ja andando (e nao completa) e violacao,
+            -- menos quando e a de boss (prioridade pedida)
+            for _, a in ipairs(Active:GetChildren()) do
+                local d = Defs[a.Name]
+                if a.Value > 0 and a.Value < d.Objective.Count and not def.Miniboss then
+                    SIM.finishAllViolations += 1
+                    SIM.lastViolation = ("%s com %s em %d/%d"):format(data.Id, a.Name, a.Value, d.Objective.Count)
+                end
+            end
             local v = Instance.new("IntValue"); v.Name = data.Id; v.Value = 0; v.Parent = Active
             local t = Taken:FindFirstChild(data.Id) or Instance.new("IntValue")
-            t.Name = data.Id; t.Value = QuestsMod.Window(workspace:GetServerTimeNow()); t.Parent = Taken
+            t.Name = data.Id
+            t.Value = def.Miniboss and -QuestsMod.MinibossHour(workspace:GetServerTimeNow()) or QuestsMod.Window(workspace:GetServerTimeNow())
+            t.Parent = Taken
             table.insert(WORLD.nativeTakeLog, data.Id)
             reply = { ok = true }
         end

@@ -1,4 +1,4 @@
-# Ascendia Hub v11 (Ascendia Online, Roblox)
+# Ascendia Hub v12 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,25 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v12 (termina as 3 quests e prioriza boss)
+
+- **Termina todas as quests antes de voltar ao quadro.** Uma quest completa não faz mais o hub sair da luta. Ele continua nos mobs das outras quests e só volta ao quadro, para abrir os baús e pegar quests novas, quando **todas** as quests pegas estiverem completas. Logo depois de pegar quests (antes do primeiro abate), ele ainda pode ir a outro quadro completar as vagas.
+  - **Escape:** se nenhuma quest aberta andar por **5 min** (por exemplo, mob que não aparece), ele entrega as completas e pega outras mesmo assim. Isso fica em **Quest > Quest parada libera o quadro** (0 = nunca).
+  - Para voltar ao jeito antigo, desligue **Quest > Terminar todas antes de voltar**.
+- **Prioridade para quest de boss.** O hub lê as quests de boss e de miniboss do próprio jogo. São as ofertas normais cujo mob é boss em `Data.Mobs`, mais as ofertas de miniboss da hora atual (`MinibossOffers`). Quando uma delas está disponível **e o boss está vivo**, ele vai ao quadro na hora, mesmo no meio das outras quests, e pega essa quest antes de qualquer outra.
+  - O boss conta como vivo quando aparece em `workspace.Alive` ou quando o timer em `ReplicatedStorage.BossSpawns` diz que ele está vivo ou que o respawn já venceu.
+  - A quest de boss ignora o rank mínimo e o nível, como no script público.
+  - Com as 3 vagas cheias, ele **larga a quest aberta com menos progresso** para abrir vaga. Nunca larga uma completa nem outra do mesmo boss. Isso pode ser desligado em **Quest > Abrir vaga para o boss**.
+  - Com **Quest > Boss só quando vivo** desligado, ele pega a quest do boss mesmo com o boss morto.
+- Os nomes `MinibossOffers`, `MinibossHour`, `Data.Mobs`, `BossSpawns`, o pedido `Abandon` e a marca `Taken = -hora` do miniboss vêm do script público. **Não foram medidos no jogo.**
+
+Simulação: **164 de 164 testes passaram em 7 execuções seguidas**. Testes novos:
+- no ciclo de 4 min pelo sistema do jogo, o hub fez 15 pedidos de quest e **nunca pegou quest nova com outra pela metade**;
+- com o boss morto, a quest dele ficou no quadro;
+- quando o boss nasceu, com as 3 vagas cheias, o hub largou 1 quest aberta, pegou a de boss **uma vez só** e matou o boss.
+
+**Não testado no jogo.**
 
 ## Novidades da v11 (só os mobs da missão)
 
@@ -133,7 +152,7 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 | Aba | Configurações |
 |---|---|
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
-| Quest | **Rank mínimo (S/A/B...), rank primeiro, aceitar rank menor se faltar, lista de ofertas com rank e nível**, quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
+| Quest | **Terminar todas antes de voltar, quest parada libera o quadro (min), prioridade de quest de boss, abrir vaga para o boss, boss só quando vivo**, **Rank mínimo (S/A/B...), rank primeiro, aceitar rank menor se faltar, lista de ofertas com rank e nível**, quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
 | Combate | **Veredito do golpe (barra no topo e diagnóstico)**, **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
 | Movimento | Voar, **teleporte (salto e intervalo)** ou andar, **atravessar paredes**, velocidade do voo, **posição (Auto, em cima, embaixo, de lado) e profundidade embaixo**, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |

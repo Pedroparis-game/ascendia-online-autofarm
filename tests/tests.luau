@@ -192,6 +192,8 @@ CONFIG.Profile = "teste"
 
 -- 5) Ciclo completo pelo caminho da TELA (sem os sistemas do jogo): quest -> mobs da quest -> entregar
 CONFIG.Native.Enabled = false
+-- caminho da tela: entrega uma quest por vez (o contador de XP da tela perde subidas de varios niveis num passo so)
+CONFIG.Quest.FinishAllFirst = false
 CONFIG.Farm.Position = "Above" -- mundo da tela: o botao Attack alcanca 8 st em qualquer direcao
 CONFIG.Human.BreakEveryMin, CONFIG.Human.BreakEveryMax = 99999, 99999
 CONFIG.Human.MicroPause.chance = 0
@@ -336,6 +338,7 @@ CONFIG.Farm.SideFallback = true
 CONFIG.Farm.Position = "Auto"
 CONFIG.Quest.OnlyQuestMobs = true
 -- 7) Ciclo completo pelos SISTEMAS DO JOGO (WeaponController.Use + quests por pedido "Take")
+CONFIG.Quest.FinishAllFirst = true
 local N = T.Native
 check("achou os modulos do jogo: " .. N.status, N.ok and N.questsOk, N.status)
 check("gancho do golpe instalado", N.hooked ~= nil)
@@ -381,6 +384,9 @@ check(("pedidos recusados pelo quadro: %d"):format(SIM.nativeRefused), SIM.nativ
 check(("em cima, de pe: dano levado %.0f"):format(SIM.damageTaken), SIM.damageTaken < 25)
 check("com o gancho nao precisou bater de lado", State.sideFor.Slime == nil)
 check(("XP ganho no ciclo: %d"):format(WORLD.xpTotal - xp0), WORLD.xpTotal - xp0 > 0)
+check(("terminar todas: nunca pegou quest nova com outra pela metade (%d vezes)"):format(SIM.finishAllViolations),
+    SIM.finishAllViolations == 0, tostring(SIM.lastViolation))
+check(("terminar todas: mesmo assim voltou e pegou de novo (%d pedidos Take)"):format(#WORLD.nativeTakeLog), #WORLD.nativeTakeLog >= 6)
 
 -- 7b) Sem o gancho (golpe so na caixa da frente): de cima erra, o hub cai para o lado (v4) e volta a acertar
 CONFIG.Native.ReachHook = false
@@ -733,6 +739,98 @@ do
     end
     check("so missao: nenhum Boar levou golpe", not boarHit)
     for _, b in ipairs(boars) do WORLD.mobs[b] = nil; b:Destroy() end
+end
+
+-- 14) v12: terminar todas as quests antes de voltar ao quadro + prioridade para a quest de boss
+do
+    local base = { questEnabled = true, onlyQuest = true, boardReady = true, maxActive = 3, authoritative = true,
+        occupied = 3, finishAll = true, questMobs = { "Slime" }, questMobVisible = true }
+    local function with(t) local o = table.clone(base) for k, v in pairs(t) do o[k] = v end return o end
+    check("terminar todas: 1 completa e 2 andando -> continua lutando",
+        QM.decide(with({ quests = { { cur = 3, max = 3 }, { cur = 1, max = 5 }, { cur = 0, max = 2 } } })) == "FARM_QUEST")
+    check("terminar todas: todas completas -> vai entregar",
+        QM.decide(with({ quests = { { cur = 3, max = 3 }, { cur = 5, max = 5 } }, questMobs = {} })) == "TURN_IN")
+    check("terminar todas: quests paradas ha muito tempo -> entrega as completas",
+        QM.decide(with({ quests = { { cur = 3, max = 3 }, { cur = 1, max = 5 } }, stalled = true })) == "TURN_IN")
+    check("terminar todas: vaga livre com quest andando -> nao volta para pegar mais",
+        QM.decide(with({ occupied = 2, quests = { { cur = 1, max = 5 }, { cur = 0, max = 2 } } })) == "FARM_QUEST")
+    check("terminar todas: logo depois de pegar (nenhum abate) -> completa as vagas",
+        QM.decide(with({ occupied = 2, quests = { { cur = 0, max = 5 }, { cur = 0, max = 2 } } })) == "GET_QUEST")
+    check("terminar todas desligado: entrega a completa na hora (antigo)",
+        QM.decide(with({ finishAll = false, quests = { { cur = 3, max = 3 }, { cur = 1, max = 5 } } })) == "TURN_IN")
+    check("boss: quest de boss disponivel passa na frente da luta",
+        QM.decide(with({ bossAvailable = true, quests = { { cur = 1, max = 5 } } })) == "GET_QUEST")
+    check("boss: quadro em espera -> segue lutando",
+        QM.decide(with({ bossAvailable = true, boardReady = false, quests = { { cur = 1, max = 5 } } })) == "FARM_QUEST")
+    local drop = QM.pickAbandon({ { id = "a", cur = 3, max = 3, tier = "S" }, { id = "b", cur = 4, max = 8, tier = "B" },
+        { id = "c", cur = 1, max = 2, tier = "A" }, { id = "d", cur = 0, max = 1, mob = "Bramble", boss = true } }, "Bramble")
+    check("boss: larga a de menor valor (nunca a completa nem a do proprio boss)", drop and drop.id == "b", drop and drop.id)
+    check("boss: nada para largar quando todas estao completas",
+        QM.pickAbandon({ { id = "a", cur = 3, max = 3 }, { id = "b", cur = 8, max = 8 } }, "X") == nil)
+    local ro = QM.rankOffers({ { tier = "S", xp = 999, kills = 1 }, { tier = "BOSS", boss = true, xp = 1, kills = 9 } }, "XpPerKill", nil, true)
+    check("boss: oferta de boss vem antes ate da rank S", ro[1].boss == true)
+
+    -- mundo: miniboss "Bramble" (Data.Mobs diz miniboss), quest so em MinibossOffers, nivel 40 (o jogo ignora p/ boss)
+    CONFIG.Native.Enabled, CONFIG.Native.ReachHook = true, true
+    CONFIG.Quest.FinishAllFirst, CONFIG.Quest.BossPriority, CONFIG.Quest.BossMakeRoom, CONFIG.Quest.BossOnlyWhenUp = true, true, true, true
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    State.boardFull, State.nextBoardVisit = false, 0
+    -- quadro renovado: o que foi pego nesta janela nos testes anteriores volta a aparecer
+    for _, v in ipairs(nativeActive.Parent:FindFirstChild("Taken"):GetChildren()) do v:Destroy() end
+    table.clear(T.Native.backoff)
+    SIM.bossOffer = true
+    local take0, viol0 = #WORLD.nativeTakeLog, SIM.finishAllViolations
+    hum.Health = 100
+    T.setFarming(true)
+    -- golpe fraco: as quests andam devagar e as 3 vagas continuam cheias quando o boss nascer
+    local dmg0 = SIM.dmgPerHit
+    SIM.dmgPerHit = 2
+    SIM.trace = {}
+    for _ = 1, 30 do
+        runSim(1)
+        table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s"):format(SIM.time, tostring(State.action), State.status, tostring(State.questText)))
+        if WORLD.nativeActiveCount() == 3 then break end
+    end
+    runSim(5)
+    if WORLD.nativeActiveCount() ~= 3 then for _, l in ipairs(SIM.trace) do realPrint("  trace14a: " .. l) end end
+    local tookBoss = false
+    for i = take0 + 1, #WORLD.nativeTakeLog do if WORLD.nativeTakeLog[i] == "BossHunt" then tookBoss = true end end
+    check("boss: com o boss morto (sem timer vivo) nao pega a quest dele", not tookBoss, table.concat(WORLD.nativeTakeLog, ",", take0 + 1))
+    check("boss: pegou as quests normais (3 vagas cheias)", WORLD.nativeActiveCount() == 3, tostring(WORLD.nativeActiveCount()))
+    -- o boss nasce: timer vivo em ReplicatedStorage.BossSpawns e o modelo no mapa
+    local spawns = folder("BossSpawns", RS)
+    local timer = Instance.new("Folder"); timer.Name = "BrambleTimer"
+    timer:SetAttribute("MobType", "Bramble"); timer:SetAttribute("Alive", true); timer.Parent = spawns
+    local bramble = WORLD.spawnMob("Bramble", Vector3.new(40, 3, -30))
+    local before = {}
+    for _, v in ipairs(nativeActive:GetChildren()) do before[v.Name] = v.Value end
+    local ab0, bk0, take1 = #WORLD.abandonLog, WORLD.killsByKind.Bramble or 0, #WORLD.nativeTakeLog
+    SIM.trace = {}
+    for _ = 1, 12 do
+        runSim(5)
+        table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s"):format(SIM.time, tostring(State.action), State.status, tostring(State.questText)))
+    end
+    T.setFarming(false)
+    runSim(1)
+    local bossTakes = 0
+    for i = take1 + 1, #WORLD.nativeTakeLog do if WORLD.nativeTakeLog[i] == "BossHunt" then bossTakes += 1 end end
+    check(("boss: com o boss vivo pegou a quest dele uma vez so (%d)"):format(bossTakes), bossTakes == 1,
+        table.concat(WORLD.nativeTakeLog, ",", take1 + 1))
+    local dropped = WORLD.abandonLog[ab0 + 1]
+    local need = dropped and ({ WolfTrouble = 2, SlimeSplatter = 3, SlimePurge = 8 })[dropped]
+    check(("boss: abriu vaga largando 1 quest aberta (%s)"):format(tostring(dropped)),
+        #WORLD.abandonLog - ab0 == 1 and need ~= nil and (before[dropped] or 0) < need, table.concat(WORLD.abandonLog, ","))
+    check(("boss: matou o Bramble (%d)"):format((WORLD.killsByKind.Bramble or 0) - bk0), (WORLD.killsByKind.Bramble or 0) - bk0 >= 1)
+    check("boss: contou a quest largada (e ela nao virou completa)", (State.questsAbandoned or 0) >= 1)
+    check(("terminar todas: nenhuma quest normal pega com outra pela metade (%d)"):format(SIM.finishAllViolations - viol0),
+        SIM.finishAllViolations == viol0, tostring(SIM.lastViolation))
+    if bossTakes ~= 1 or (WORLD.killsByKind.Bramble or 0) - bk0 < 1 then for _, l in ipairs(SIM.trace) do realPrint("  trace14: " .. l) end end
+    SIM.bossOffer = false
+    SIM.dmgPerHit = dmg0
+    timer:Destroy()
+    runSim(6) -- deixa renascer o que ia renascer e tira todos os Bramble do mapa
+    for m, kind in pairs(WORLD.mobs) do if kind == "Bramble" then WORLD.mobs[m] = nil; m:Destroy() end end
+    local _ = bramble
 end
 
 CONFIG.Quest.OnlyQuestMobs = false

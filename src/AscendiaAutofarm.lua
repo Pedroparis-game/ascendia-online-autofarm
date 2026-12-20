@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v11 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v12 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 11,
+    Version = 12,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -90,6 +90,11 @@ local DEFAULT_CONFIG = {
         MinRank = "B",        -- so pega quests deste rank para cima (ordem S > A > B > C > D > E > F)
         RankFirst = true,     -- ordena pelo rank antes do criterio "Melhor quest"
         AllowLowerRanks = false, -- sem quest do rank minimo disponivel, aceita as de rank menor
+        FinishAllFirst = true, -- termina TODAS as quests pegas antes de voltar ao quadro (entregar e pegar mais)
+        StallMinutes = 5,      -- min sem progresso em nenhuma quest aberta -> entrega/pega mesmo assim (0 = nunca)
+        BossPriority = true,   -- quest de boss/miniboss disponivel (e o boss vivo) vem antes de tudo
+        BossMakeRoom = true,   -- vagas cheias: abandona a quest aberta com menos progresso para pegar a de boss
+        BossOnlyWhenUp = true, -- so pega a quest de boss com o boss vivo ou o timer de respawn vencido
     },
     Floor = {
         AutoEnabled = false,
@@ -356,20 +361,29 @@ function QuestMachine.decide(o)
     -- bau de recompensa da quest (do jogador) pronto: abre antes de qualquer luta
     if o.chestReady then return "CLAIM", "bau da quest pronto" end
     local quests = o.quests or (o.progress and { o.progress }) or {}
-    local anyComplete, open = false, 0
+    local anyComplete, open, started = false, 0, false
     for _, q in ipairs(quests) do
         if q.cur >= q.max then anyComplete = true else open += 1 end
+        if q.cur > 0 then started = true end
     end
     local hasMob = o.questMob ~= nil or (o.questMobs ~= nil and #o.questMobs > 0)
+    -- "terminar todas antes de voltar": quadro so com tudo pronto, logo depois de pegar (nenhum abate ainda)
+    -- ou quando nenhuma quest aberta anda ha muito tempo (mob sumido, quest impossivel)
+    local backToBoard = not o.finishAll or open == 0 or o.stalled
     if o.questEnabled then
-        if anyComplete and o.boardReady then return "TURN_IN", "quest completa" end
+        -- quest de boss disponivel (boss vivo): passa na frente de tudo, ate de "terminar todas"
+        if o.bossAvailable and o.boardReady then return "GET_QUEST", "quest de boss disponivel" end
+        if anyComplete and o.boardReady and backToBoard then
+            return "TURN_IN", open == 0 and "todas as quests completas" or "quests paradas: entregando as completas"
+        end
         -- lista vinda do jogo (authoritative) e exata: lista vazia = sem quest, sem precisar da dica na tela
         if #quests == 0 and (o.authoritative or o.hintNewQuest or not o.hasQuest) and o.boardReady
             and not (o.authoritative and o.boardFull) then
             return "GET_QUEST", "sem quest ativa"
         end
         local occupied = o.occupied or #quests
-        if #quests > 0 and occupied < (o.maxActive or 1) and not o.boardFull and o.boardReady then
+        if #quests > 0 and occupied < (o.maxActive or 1) and not o.boardFull and o.boardReady
+            and (backToBoard or not (started or anyComplete)) then
             return "GET_QUEST", ("pegando mais quests (%d/%d)"):format(occupied, o.maxActive)
         end
         if hasMob and (open > 0 or #quests == 0) then
@@ -451,6 +465,7 @@ function QuestMachine.rankOffers(offers, criterion, dist, rankFirst)
     end
     local list = table.clone(offers)
     table.sort(list, function(a, b)
+        if (a.boss == true) ~= (b.boss == true) then return a.boss == true end -- quest de boss sempre primeiro
         if rankFirst then
             local ra, rb = QuestMachine.rankValue(a.tier), QuestMachine.rankValue(b.tier)
             if ra ~= rb then return ra > rb end
@@ -460,6 +475,19 @@ function QuestMachine.rankOffers(offers, criterion, dist, rankFirst)
         return (a.xp or 0) / math.max(a.kills or 10, 1) > (b.xp or 0) / math.max(b.kills or 10, 1)
     end)
     return list
+end
+
+-- Quest a largar para abrir vaga para a de boss (como o script publico): a aberta de menor valor,
+-- valor = (boss 1000) + progresso% + rank; nunca uma completa nem uma do proprio boss. Pura.
+function QuestMachine.pickAbandon(active, bossMob)
+    local drop, cost
+    for _, q in ipairs(active) do
+        if q.id and q.cur < q.max and q.mob ~= bossMob then
+            local v = (q.boss and 1000 or 0) + q.cur / math.max(q.max, 1) * 100 + QuestMachine.rankValue(q.tier)
+            if not cost or v < cost then drop, cost = q, v end
+        end
+    end
+    return drop
 end
 
 -- Altura adaptativa sobre o mob. ev: "nodamage" (nao acertamos) | "hurt" (levamos dano). Pura.
@@ -601,6 +629,7 @@ local function loadProfile(name)
         if type(data.Farm) == "table" then data.Farm.FarmOthersWhenNoQuestMob = nil end
         data.Version = 11
     end
+    if data.Version == 11 then data.Version = 12 end -- v11 -> v12: so campos novos (terminar todas, boss)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1755,6 +1784,7 @@ function Native.init()
     Native.Stand = nativeRequire(mods, { "Controllers", "Stand" })
     Native.StateSvc = nativeRequire(mods, { "Packages", "StateService" })
     Native.Quests = nativeRequire(mods, { "Data", "Quests" })
+    Native.Mobs = nativeRequire(mods, { "Data", "Mobs" }) -- GetByName(mob).boss/.miniboss (script publico)
     Native.Net = nativeRequire(mods, { "Packages", "NetRay" })
     Native.ok = Native.Weapon ~= nil and type(Native.Weapon.Use) == "function"
     local q, net = Native.Quests, Native.Net
@@ -1945,7 +1975,8 @@ function Native.activeQuests()
             local obj = def and type(def.Objective) == "table" and def.Objective
             if obj and obj.Kind == "Defeat" and type(e.Value) == "number" then
                 table.insert(list, { id = e.Name, cur = e.Value, max = tonumber(obj.Count) or 1, mob = obj.Mob,
-                    text = tostring(def.Name or e.Name) })
+                    text = tostring(def.Name or e.Name), tier = def.Tier,
+                    boss = def.Miniboss == true or Native.isBossMob(obj.Mob) })
             end
         end
     end
@@ -2003,7 +2034,7 @@ function Native.offers()
                     local obj = def and type(def.Objective) == "table" and def.Objective
                     local prev = taken and taken:FindFirstChild(id)
                     local usable = obj and def.Enabled ~= false and not def.Miniboss and obj.Kind == "Defeat"
-                        and not nameMatches(tostring(obj.Mob), BOSS_NAMES)
+                        and not Native.isBossMob(obj.Mob)
                         and not active:FindFirstChild(id) and not (prev and prev.Value == window)
                     if usable and level and (def.LevelRequirement or 0) > level.Value then
                         -- quest boa que o nivel ainda nao deixa pegar: aparece no diagnostico
@@ -2023,14 +2054,123 @@ function Native.offers()
     return out
 end
 
+-- Mob e boss/miniboss? Pelos dados do jogo (Data.Mobs.GetByName -> .boss/.miniboss, como o script publico);
+-- sem o modulo, pela lista de nomes das wikis.
+Native.bossCache = {}
+function Native.isBossMob(mob)
+    if type(mob) ~= "string" then return false end
+    local c = Native.bossCache[mob]
+    if c ~= nil then return c end
+    local M, r = Native.Mobs, nil
+    if type(M) == "table" and type(M.GetByName) == "function" then
+        local ok, d = pcall(M.GetByName, mob)
+        if ok then r = type(d) == "table" and (d.boss or d.miniboss) and true or false end
+    end
+    if r == nil then r = nameMatches(mob, BOSS_NAMES) end
+    Native.bossCache[mob] = r
+    return r
+end
+
+-- Boss vivo agora? Modelo vivo em workspace.Alive (atributo MobType) ou timer em ReplicatedStorage.BossSpawns
+-- (atributos MobType, Alive, RespawnAt, NoRespawn; nomes do script publico, nao medidos).
+function Native.bossUp(mob)
+    local alive = workspace:FindFirstChild("Alive")
+    if alive then
+        for _, m in ipairs(alive:GetChildren()) do
+            if m:GetAttribute("MobType") == mob then
+                local h = m:FindFirstChildOfClass("Humanoid")
+                if h and h.Health > 0 then return true end
+            end
+        end
+    end
+    local timers = ReplicatedStorage:FindFirstChild("BossSpawns")
+    if timers then
+        local now = workspace:GetServerTimeNow()
+        for _, t in ipairs(timers:GetChildren()) do
+            if t:GetAttribute("MobType") == mob then
+                local respawn = tonumber(t:GetAttribute("RespawnAt")) or 0
+                if t:GetAttribute("Alive") == true
+                    or (not t:GetAttribute("NoRespawn") and respawn > 0 and respawn <= now) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- Ofertas de quest de boss/miniboss nos quadros deste floor (Offers + MinibossOffers da hora atual).
+-- Como o script publico: ignoram o nivel; "ja pega" = Taken[id] == -MinibossHour (miniboss) ou a janela.
+function Native.bossOffers()
+    local Q, q = Native.Quests, CONFIG.Quest
+    if not q.BossPriority or not Native.questsUsable() then return {} end
+    local active, taken = Native.questFolders()
+    local now = workspace:GetServerTimeNow()
+    local okW, window = pcall(Q.Window, now)
+    if not okW then return {} end
+    local hour
+    if type(Q.MinibossHour) == "function" then
+        local ok, h = pcall(Q.MinibossHour, now)
+        if ok and type(h) == "number" then hour = h end
+    end
+    local models = {}
+    if type(Q.BoardModels) == "function" then
+        local ok, m = pcall(Q.BoardModels)
+        if ok and type(m) == "table" then models = m end
+    end
+    local out, seen, up = {}, {}, {}
+    for boardId, board in pairs(Q.Boards) do
+        local point = type(board) == "table" and (board.Floor or 1) == (Q.Floor or 1) and boardPoint(models[boardId])
+        if point then
+            local ids = {}
+            local ok, list = pcall(Q.Offers, window, boardId)
+            if ok and type(list) == "table" then for _, id in ipairs(list) do table.insert(ids, id) end end
+            if hour and type(Q.MinibossOffers) == "function" then
+                local okM, mlist = pcall(Q.MinibossOffers, hour, boardId)
+                if okM and type(mlist) == "table" then for _, id in ipairs(mlist) do table.insert(ids, id) end end
+            end
+            for _, id in ipairs(ids) do
+                local def = Q.Definitions[id]
+                local obj = def and type(def.Objective) == "table" and def.Objective
+                local isBoss = obj and (def.Miniboss == true or Native.isBossMob(obj.Mob))
+                local epoch = def and def.Miniboss and hour and -hour or window
+                local prev = taken and taken:FindFirstChild(id)
+                if isBoss and not seen[id] and def.Enabled ~= false and obj.Kind == "Defeat"
+                    and not active:FindFirstChild(id) and not (prev and prev.Value == epoch)
+                    and (Native.backoff[id] or 0) <= os.clock() then
+                    seen[id] = true
+                    if up[obj.Mob] == nil then up[obj.Mob] = not q.BossOnlyWhenUp or Native.bossUp(obj.Mob) end
+                    if up[obj.Mob] then
+                        table.insert(out, { id = id, board = boardId, point = point, mob = obj.Mob, boss = true,
+                            kills = tonumber(obj.Count), xp = defXp(def), text = tostring(def.Name or id),
+                            tier = "BOSS", level = def.LevelRequirement })
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
 -- Ofertas que passam no filtro de rank (Quest.MinRank; ranks menores so com AllowLowerRanks).
+-- As de boss (Quest.BossPriority, boss vivo) passam por fora do filtro e vem primeiro.
 function Native.goodOffers()
     local all = Native.offers()
     local q = CONFIG.Quest
     local list, fallback = QuestMachine.filterRanks(all, q.MinRank, q.AllowLowerRanks)
     State.rankFallback = fallback
     State.rankSkipped = #all - (fallback and 0 or #list)
+    local bosses = Native.bossOffers()
+    for i, o in ipairs(bosses) do table.insert(list, i, o) end
     return list
+end
+
+-- Vale ir ao quadro pela quest de boss agora? Ha oferta e ha vaga (ou da para abrir vaga largando uma aberta).
+function Native.bossWanted(maxActive)
+    local offers = Native.bossOffers()
+    if #offers == 0 then return false, nil end
+    local list, occupied = Native.activeQuests()
+    if occupied < maxActive then return true, offers end
+    if not CONFIG.Quest.BossMakeRoom then return false, nil end
+    return QuestMachine.pickAbandon(list, offers[1].mob) ~= nil, offers
 end
 
 -- Resumo para a tela: por que nao ha quest boa (rank baixo no quadro ou nivel baixo para as boas).
@@ -2511,10 +2651,13 @@ end
 
 -- Pega as melhores quests pelo sistema do jogo: vai ao quadro da melhor oferta e pede "Take" de cada uma.
 local function nativeTakeQuests(alive)
-    local _, occupied = Native.activeQuests()
+    local activeList, occupied = Native.activeQuests()
     local maxActive = questMaxActive()
-    if occupied >= maxActive then State.boardFull, State.boardFullAt = true, os.clock(); return true end
     local offers = Native.goodOffers()
+    -- vagas cheias: so continua se ha quest de boss e da para abrir vaga (Quest.BossMakeRoom)
+    local makeRoom = offers[1] ~= nil and offers[1].boss and CONFIG.Quest.BossMakeRoom
+        and QuestMachine.pickAbandon(activeList, offers[1].mob) ~= nil
+    if occupied >= maxActive and not makeRoom then State.boardFull, State.boardFullAt = true, os.clock(); return true end
     if #offers == 0 then
         State.boardFull, State.boardFullAt = true, os.clock()
         local secs = Native.boardRefreshIn() or -1
@@ -2532,7 +2675,24 @@ local function nativeTakeQuests(alive)
     if not goNear(best.point, math.max(reach - 3, 3), alive) then return false end
     local took, names = 0, {}
     for _, o in ipairs(ranked) do
-        if not alive() or occupied >= maxActive then break end
+        if not alive() then break end
+        if occupied >= maxActive then
+            -- so a de boss abre vaga: larga a aberta de menor valor (nunca completa nem do mesmo boss)
+            if not (o.boss and CONFIG.Quest.BossMakeRoom and o.board == best.board) then break end
+            local drop = QuestMachine.pickAbandon((Native.activeQuests()), o.mob)
+            if not drop then break end
+            task.wait(rng:NextNumber(0.5, 1.1))
+            local r = Native.questRequest({ Action = "Abandon", Id = drop.id }, 8)
+            if not (type(r) == "table" and r.ok) then
+                State.lastQuestError = type(r) == "table" and tostring(r.message) or "sem resposta"
+                Native.backoff[o.id] = os.clock() + 15
+                break
+            end
+            occupied -= 1
+            if State.nativeLast then State.nativeLast[drop.id] = nil end -- largada nao conta como completa
+            State.questsAbandoned = (State.questsAbandoned or 0) + 1
+            notify(("Larguei %s (%d/%d) para pegar a quest de boss %s"):format(drop.text or drop.id, drop.cur, drop.max, o.text))
+        end
         if o.board == best.board then
             task.wait(rng:NextNumber(0.5, 1.1))
             local r = Native.questRequest({ Action = "Take", Id = o.id }, 8)
@@ -3128,7 +3288,7 @@ local function refreshQuestInfo()
         local seenIds = {}
         for _, q in ipairs(list) do seenIds[q.id] = true end
         for id, q in pairs(State.nativeLast or {}) do
-            if not seenIds[id] then doneNow += 1 end -- o hub nunca abandona quest: sumiu = completou
+            if not seenIds[id] then doneNow += 1 end -- sumiu = completou (as que o hub larga saem de nativeLast antes)
         end
         State.nativeLast = {}
         for _, q in ipairs(list) do State.nativeLast[q.id] = q end
@@ -3183,11 +3343,30 @@ local function refreshQuestInfo()
         local key = tostring(q.id or q.text or q.mob or i)
         local seen = State.questSeen[key]
         if not seen or seen.cur ~= q.cur then
-            State.questSeen[key] = { cur = q.cur, t = now }
+            State.questSeen[key] = { cur = q.cur, t = now, p = now } -- t: rodizio (reinicia); p: ultimo progresso
             if State.questFocusKey == key then State.questFocusKey, State.questFocusMob = nil, nil end
         elseif q.cur < q.max and q.mob and (not oldestT or seen.t < oldestT) then
             oldest, oldestT = { key = key, mob = q.mob }, seen.t
         end
+    end
+    -- parada: ha quest aberta e nenhuma andou nos ultimos StallMinutes (libera o quadro com "terminar todas")
+    local newest, anyOpen = nil, false
+    for i, q in ipairs(list) do
+        local seen = State.questSeen[tostring(q.id or q.text or q.mob or i)]
+        if q.cur < q.max and seen then
+            anyOpen = true
+            local pt = seen.p or seen.t
+            if not newest or pt > newest then newest = pt end
+        end
+    end
+    local stallMin = CONFIG.Quest.StallMinutes
+    State.questStalled = anyOpen and stallMin > 0 and newest ~= nil and now - newest > stallMin * 60
+    -- quest de boss: confere as ofertas a cada leitura (2 s); so com o sistema de quests do jogo
+    State.bossWanted = false
+    if Native.questsUsable() and CONFIG.Quest.BossPriority then
+        local ok, want, offers = pcall(Native.bossWanted, questMaxActive())
+        State.bossWanted = ok and want == true
+        State.bossOffer = ok and offers and offers[1] and ("%s (%s)"):format(offers[1].text, tostring(offers[1].mob)) or nil
     end
     local focusAfter = CONFIG.Quest.FocusAfter
     if State.questFocusKey and (now - (State.questFocusAt or now) > 60 or not State.questSeen[State.questFocusKey]) then
@@ -3354,6 +3533,9 @@ function Flow.farmStep()
         onlyQuest = CONFIG.Quest.OnlyQuestMobs,
         farmNoQuest = CONFIG.Quest.FarmWhenNoQuest,
         chestReady = CONFIG.Quest.CollectChests and Native.questsUsable() and #Native.chests() > 0,
+        finishAll = CONFIG.Quest.FinishAllFirst,
+        stalled = State.questStalled,
+        bossAvailable = State.bossWanted,
     })
     State.action, State.actionWhy = action, why
 
@@ -4047,7 +4229,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v11  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v12  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -4667,6 +4849,11 @@ local function runHub()
             { "S", "A", "B", "C", "D", "E", "F" }, { "S", "A ou S", "B, A ou S", "C+", "D+", "E+", "Qualquer" })
         toggleP(c, "Rank primeiro", "S antes de A antes de B; depois o criterio abaixo", "Quest.RankFirst")
         toggleP(c, "Aceitar rank menor se faltar", "Desligado: sem S/A/B, so farma mobs", "Quest.AllowLowerRanks")
+        toggleP(c, "Terminar todas antes de voltar", "So volta ao quadro com todas as quests pegas completas", "Quest.FinishAllFirst")
+        sliderP(c, "Quest parada libera o quadro", "Min sem progresso em nenhuma quest. 0 = nunca", "Quest.StallMinutes", 0, 30, 1, " min")
+        toggleP(c, "Prioridade: quest de boss", "Boss vivo e quest dele no quadro: pega antes de tudo", "Quest.BossPriority")
+        toggleP(c, "Abrir vaga para o boss", "Vagas cheias: larga a quest aberta com menos progresso", "Quest.BossMakeRoom")
+        toggleP(c, "Boss so quando vivo", "Desligado: pega a quest do boss mesmo morto", "Quest.BossOnlyWhenUp")
         dropdownP(c, "Melhor quest", "Desempate dentro do rank", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
             { "Mais XP por abate", "Mais XP", "Menos abates", "Mob mais perto" })
         toggleP(c, "So mobs da missao", "Nunca bate em mob que as quests ativas nao pedem", "Quest.OnlyQuestMobs")
@@ -4676,8 +4863,10 @@ local function runHub()
         sliderP(c, "Espera entre visitas ao quadro", nil, "Quest.BoardCooldown", 5, 120, 1, " s")
         sliderP(c, "Abates por quest (reserva)", "So se a tela nao mostrar o progresso. 0 = desliga", "Quest.KillsPerCycle", 0, 100, 1)
         info(c, function()
-            return ("Lido: %s\nUltima escolhida: %s\nRank: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
+            return ("Lido: %s\nUltima escolhida: %s\nRank: %s\nBoss: %s | largadas: %d%s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
                 State.lastOffer or "-", State.rankStatus or Native.rankReason() or "ok",
+                State.bossOffer or "nenhuma quest de boss com boss vivo", State.questsAbandoned or 0,
+                State.questStalled and " | quests paradas" or "",
                 bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
         end)
         info(c, function()
@@ -5288,7 +5477,7 @@ local function runHub()
         pcall(Native.installRequestWatch)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v11 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v12 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end
