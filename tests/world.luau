@@ -46,6 +46,7 @@ local function spawnMob(kind, pos)
     h.MaxHealth = 30
     h.Health = 30
     h.Parent = m
+    m:SetAttribute("MobType", kind)
     m.Parent = mobsFolder
     WORLD.mobs[m] = kind
     return m
@@ -220,7 +221,13 @@ attackBtn.Activated:Connect(function()
     end
     if not best then SIM.attackMiss = (SIM.attackMiss or 0) + 1 return end
     SIM.lastAccepted = SIM.time
+    WORLD.damageMob(best)
+end)
+
+-- Dano num mob (servidor): abate, XP, progresso das quests pela tela e pelo sistema do jogo, respawn.
+function WORLD.damageMob(best)
     local kind = WORLD.mobs[best]
+    if not kind then return end
     local mr = best:FindFirstChild("HumanoidRootPart")
     local h = best:FindFirstChildOfClass("Humanoid")
     if best == WORLD.contestedMob then WORLD.contestedHits += 1 end
@@ -234,6 +241,7 @@ attackBtn.Activated:Connect(function()
             if a.offer.mob == kind and a.cur < a.offer.max then a.cur += 1 end
         end
         refreshQuestLabel()
+        if WORLD.nativeKill then WORLD.nativeKill(kind) end
         local pos = mr.Position
         local contested = best == WORLD.contestedMob
         task.delay(5, function()
@@ -242,7 +250,7 @@ attackBtn.Activated:Connect(function()
             if contested then WORLD.contestedMob = m2 end
         end)
     end
-end)
+end
 WORLD.killsByKind = {}
 SIM.render3d = true
 INST[service("RunService")].extra.Set3dRenderingEnabled = function(_, v) SIM.render3d = v end
@@ -266,6 +274,132 @@ local function worldStep(dt)
         hum.Health = math.min(hum.MaxHealth, hum.Health + 2 * dt)
     end
 end
+
+---------------- sistemas nativos simulados (formato visto no script publico; valores inventados para o teste) ----------------
+local RS = service("ReplicatedStorage")
+local function folder(name, parent) local f = Instance.new("Folder"); f.Name = name; f.Parent = parent; return f end
+local function module(name, parent, value)
+    local m = Instance.new("ModuleScript"); m.Name = name; INST[m].extra.__module = value; m.Parent = parent; return m
+end
+local Modules = folder("Modules", RS)
+local Controllers, Packages, Data = folder("Controllers", Modules), folder("Packages", Modules), folder("Data", Modules)
+
+SIM.nativeEquipped = false
+local Hitbox = {}
+-- Consulta de golpe: caixa (size) em offset na frente do personagem; devolve mobs dentro, do mais perto ao mais longe.
+function Hitbox.Spawn(character, config)
+    SIM.hitboxQueries = (SIM.hitboxQueries or 0) + 1
+    local r = character:FindFirstChild("HumanoidRootPart")
+    local look = r.CFrame.LookVector
+    local fwd = Vector3.new(look.X, 0, look.Z)
+    fwd = fwd.Magnitude > 0 and fwd.Unit or Vector3.new(0, 0, -1)
+    local center = r.Position + fwd * (-config.offset.Position.Z)
+    local half = config.size / 2
+    local list = {}
+    for m in pairs(WORLD.mobs) do
+        local mr = m:FindFirstChild("HumanoidRootPart")
+        local d = mr.Position - center
+        if math.abs(d.X) <= half.X and math.abs(d.Y) <= half.Y and math.abs(d.Z) <= half.Z then table.insert(list, m) end
+    end
+    table.sort(list, function(a, b)
+        return (a:FindFirstChild("HumanoidRootPart").Position - r.Position).Magnitude < (b:FindFirstChild("HumanoidRootPart").Position - r.Position).Magnitude
+    end)
+    return list
+end
+local HitboxModule = { Spawn = Hitbox.Spawn }
+module("HitboxController", Controllers, HitboxModule)
+local Weapon = {}
+function Weapon.Equip(_) SIM.nativeEquipped = true; SIM.nativeEquips = (SIM.nativeEquips or 0) + 1 end
+function Weapon.Use()
+    SIM.nativeUses = (SIM.nativeUses or 0) + 1
+    if not SIM.nativeEquipped then return end
+    if SIM.lastAccepted and SIM.time - SIM.lastAccepted < SIM.attackCooldown then
+        SIM.attackRejected = (SIM.attackRejected or 0) + 1
+        return
+    end
+    SIM.lastAccepted = SIM.time
+    local targets = HitboxModule.Spawn(char, { debugDuration = 0.3, size = Vector3.new(6, 6, 6), offset = CFrame.new(0, 0, -3) })
+    if targets[1] then SIM.nativeHits = (SIM.nativeHits or 0) + 1; WORLD.damageMob(targets[1]) else SIM.nativeMiss = (SIM.nativeMiss or 0) + 1 end
+end
+module("WeaponController", Controllers, Weapon)
+module("Stand", Controllers, { IsOut = function() return false end })
+module("StateService", Packages, { Has = function(_, st) return st == "WeaponEquipped" and SIM.nativeEquipped end })
+
+-- Dados do jogador
+local PData = folder("Data", LocalPlayer)
+local PQuests = folder("Quests", PData)
+local Active, Taken = folder("Active", PQuests), folder("Taken", PQuests)
+local Prog = folder("Progression", PData)
+local LevelV = Instance.new("IntValue"); LevelV.Name = "Level"; LevelV.Value = 5; LevelV.Parent = Prog
+
+-- Quests: 4 de matar validas (XP/abate: Wolf 150, Splatter 40, Purge 25, Chores 20), 1 de nivel alto, 1 de coletar
+local Defs = {
+    WolfTrouble = { Name = "Wolf Trouble", Objective = { Kind = "Defeat", Mob = "Direwolf", Count = 2 }, Tier = "C", LevelRequirement = 3, Rewards = { XP = 300 } },
+    SlimeSplatter = { Name = "Slime Splatter", Objective = { Kind = "Defeat", Mob = "Slime", Count = 3 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 120 } },
+    SlimePurge = { Name = "Slime Purge", Objective = { Kind = "Defeat", Mob = "Slime", Count = 8 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 200 } },
+    SlimeChores = { Name = "Slime Chores", Objective = { Kind = "Defeat", Mob = "Slime", Count = 5 }, Tier = "F", LevelRequirement = 1, Rewards = { XP = 100 } },
+    EliteHunt = { Name = "Elite Hunt", Objective = { Kind = "Defeat", Mob = "Slime", Count = 1 }, Tier = "S", LevelRequirement = 50, Rewards = { XP = 9999 } },
+    GatherHerbs = { Name = "Gather Herbs", Objective = { Kind = "Collect", Item = "Herb", Count = 1 }, Tier = "S", LevelRequirement = 1, Rewards = { XP = 9999 } },
+}
+local QuestsMod = {
+    Definitions = Defs, Floor = 1, MaxActive = 3, BoardReach = 12,
+    Boards = { Forest = { Floor = 1 } },
+    Window = function(t) return math.floor(t / 60) end, -- ofertas renovam a cada minuto (no teste)
+    Offers = function(_, boardId)
+        if boardId ~= "Forest" then return {} end
+        return { "SlimeChores", "SlimePurge", "EliteHunt", "GatherHerbs", "SlimeSplatter", "WolfTrouble" }
+    end,
+    BoardModels = function() return { Forest = board } end,
+}
+module("Quests", Data, QuestsMod)
+WORLD.nativeTakeLog, SIM.nativeRefused, WORLD.nativeCompleted = {}, 0, 0
+local function promise(reply)
+    return { andThen = function(self, ok) task.delay(0.3, function() ok(reply) end) return self end }
+end
+local Net = {}
+function Net:RegisterRequestEvent(name)
+    if name ~= "Quests" then return nil end
+    return { Request = function(_, data)
+        local def = Defs[data.Id]
+        local occupied = #Active:GetChildren()
+        local reply
+        if (root.Position - boardPart.Position).Magnitude > QuestsMod.BoardReach then
+            reply = { ok = false, message = "You must be at the quest board" }
+        elseif data.Action ~= "Take" or not def or Active:FindFirstChild(data.Id) or occupied >= QuestsMod.MaxActive
+            or def.LevelRequirement > LevelV.Value then
+            reply = { ok = false, message = "Cannot take quest" }
+        else
+            local v = Instance.new("IntValue"); v.Name = data.Id; v.Value = 0; v.Parent = Active
+            local t = Taken:FindFirstChild(data.Id) or Instance.new("IntValue")
+            t.Name = data.Id; t.Value = QuestsMod.Window(workspace:GetServerTimeNow()); t.Parent = Taken
+            table.insert(WORLD.nativeTakeLog, data.Id)
+            reply = { ok = true }
+        end
+        if not reply.ok then SIM.nativeRefused += 1; SIM.lastRefusal = reply.message end
+        return promise(reply)
+    end }
+end
+module("NetRay", Packages, Net)
+-- Abate conta nas quests do jogo; completa sozinha (entrega automatica, como o script publico supoe)
+WORLD.nativeKill = function(kind)
+    for _, v in ipairs(Active:GetChildren()) do
+        local def = Defs[v.Name]
+        if def.Objective.Mob == kind and v.Value < def.Objective.Count then
+            v.Value += 1
+            if v.Value >= def.Objective.Count then
+                task.delay(0.5, function()
+                    if v.Parent then v:Destroy(); WORLD.nativeCompleted += 1; addXp(def.Rewards.XP) end
+                end)
+            end
+        end
+    end
+end
+SIM.maxNativeActive = 0
+WORLD.nativeActiveCount = function() return #Active:GetChildren() end
+-- pontos de spawn por mob
+local QA = folder("QuestAreas", RS)
+local wolfArea = folder("Direwolf", QA)
+local wp = Instance.new("Vector3Value"); wp.Value = Vector3.new(-120, 3, -60); wp.Parent = wolfArea
 
 local function runSim(seconds)
     local dt = 1 / 30

@@ -1,4 +1,4 @@
-# Ascendia Hub v5 (Ascendia Online, Roblox)
+# Ascendia Hub v6 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,20 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v6 (correção do teste da v5 no jogo)
+
+**O que o vídeo da v5 mostrou (analisei só quadros extraídos do vídeo):** jogo no PC, sem o botão "Attack" na tela. O personagem ficava **deitado** em cima do mob, porque a opção "olhar para baixo" inclinava o corpo inteiro. Os golpes saíam, mas o XP ficou parado em 5/1106 e as quests em 0/12 e 0/4. O rastreador mostra o título da quest e "0/12" em rótulos separados.
+
+**O que mudou:**
+- **Ataque pelo sistema do próprio jogo.** O hub chama o controlador de arma do jogo, o mesmo caminho do clique do jogador, e saca a arma pelo jogo quando ela está guardada. Os métodos antigos (botão, Tool, clique) continuam como reserva.
+- **Golpe que acerta de cima.** Um gancho no hitbox do jogo transforma a caixa do golpe, que fica na frente do personagem, num cubo em volta dele (alcance de 12 st, ajustável). Ele devolve só o alvo atual.
+- **Não deita mais o personagem.** Ele fica em pé, 6 st acima do mob. A inclinação está desligada por padrão.
+- **Reserva da v4.** Se de cima não tirar vida nem na altura mínima, o hub passa a bater **de lado, no chão**, como na v4, antes de trocar de método. Ele lembra isso por 2 minutos para cada tipo de mob.
+- **Até 3 quests pelo sistema do jogo.** O hub lê as quests ativas direto dos dados do jogador e as ofertas de cada quadro direto do jogo. Escolhe as melhores e pede ao jogo para pegar cada uma, perto do quadro. Pula quests acima do seu nível e quests que não são de matar. Quando faltam mobs, usa os pontos de spawn do próprio jogo para procurar. Se o sistema do jogo não for encontrado, volta ao quadro pela tela, que também foi corrigido para não ignorar o quadro quando ele continua aberto depois de um clique.
+- Perfis da v4 e da v5 carregam mantendo as gravações. A altura, a inclinação e a velocidade medida voltam ao padrão, porque a medição da v5 pode ter sido feita com golpes que erravam.
+
+**De onde vieram os nomes internos do jogo:** de um script público e legível deste jogo, [theneutral0ne/hub](https://github.com/theneutral0ne/hub) (`games/ascendia-online.lua`, v1.12.0). Esses nomes são `ReplicatedStorage.Modules` (WeaponController, HitboxController, StateService, NetRay, Data/Quests), `Player.Data.Quests.Active/Taken`, `workspace.Alive` e o atributo `MobType`. O repositório **não tem licença**, então não copiei o texto do código: escrevi a implementação do zero usando esses nomes. Não incluí o loader dele, que baixa e executa código de fora. Nada disso foi medido por mim no jogo. Tudo é conferido na hora: se algum módulo não existir, essa parte fica desligada e o hub usa o caminho antigo. A aba Combate > "Sistema do jogo" mostra o que foi encontrado.
 
 ## Novidades da v5
 
@@ -48,35 +62,37 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 |---|---|
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
 | Quest | Quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro |
-| Combate | Modo de ataque, aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
-| Movimento | Voar ou andar, velocidade do voo, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), olhar para baixo, alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
+| Combate | **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
+| Movimento | Voar ou andar, velocidade do voo, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |
 | Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |
 
 ## Testes feitos antes da entrega
 
-O repositório tem uma simulação em [`tests/`](tests/). Ela roda o script inteiro fora do Roblox, num ambiente simulado. O mundo de teste tem o que o vídeo mostrou (botão Attack, Slimes `Slime-<GUID>`, quadro com prompt, dica das setas, rótulo "Xp. a / b") e, na v5, também:
-- um quadro com **4 ofertas** e limite de **3 quests ativas**;
-- mobs que **batem em quem está perto e na mesma altura** (6 st na horizontal, 4 st na vertical);
-- um **cooldown de 0,2 s no servidor** que ignora golpes adiantados;
-- **outro jogador** parado ao lado de um Slime.
+O repositório tem uma simulação em [`tests/`](tests/). Ela roda o script inteiro fora do Roblox, num ambiente simulado. Para rodar: `sh tests/run.sh` (precisa do binário `luau`).
 
-Para rodar: `sh tests/run.sh` (precisa do binário `luau`).
+Na v6, o mundo simulado também tem **versões falsas dos sistemas do jogo**, no formato descrito acima:
+- um controlador de arma com cooldown de 0,2 s;
+- um hitbox em caixa 3 st à frente do personagem, que **erra de cima sem o gancho**;
+- quests em `Player.Data.Quests`, com limite de 3, nível mínimo e uma quest de coletar;
+- pedido "Take" que só funciona perto do quadro.
 
-Resultado: **68 de 68 testes passaram em 12 execuções seguidas** (a simulação tem sorteio, então os números variam um pouco entre execuções). Destaques:
-- **Quests:** a primeira visita aceitou as 3 melhores por XP/abate (Wolf 150, Slime 40, Slime 25) e nunca a pior. O hub ficou com 3 quests ativas e não tentou passar do limite. Em 4 minutos: 39 a 41 mobs mortos (Slime e Direwolf) e **17 a 18 quests entregues**.
-- **Voo em cima:** 5 a 7 de dano levado em 4 minutos. No teste de controle, no chão ao lado do mob, foram 50 a 179 em 30 s.
-- **Altura automática:** começando no chão, subiu sozinha para 4 a 5,5 st e passou a levar só 2 a 15 de dano em 30 s. Começando alto demais (14 st, fora do alcance do golpe), desceu para 5 a 8 st e voltou a matar.
-- **Velocidade de ataque:** com o servidor aceitando 1 golpe a cada 0,2 s, a calibração escolheu **0,24 s**, e não o intervalo mais rápido (que perderia golpes).
-- **XP/h:** o hub contou o XP ganho com no máximo 20 de diferença (de ~3700), incluindo viradas de nível.
-- Não bateu no mob do outro jogador. Parou sozinho depois de 1 minuto, parou depois de morrer além do limite, e o modo leve desligou e religou o 3D.
-- Testes que já existiam: hub (bolinha, arrastar, sliders, seletores, atalhos, perfis), arma equipada sozinha, vida baixa, troca de método sem dano, pânico e descarregar. Um perfil salvo na v4 carregou mantendo as gravações.
-- Funções puras: leitura de ofertas em vários formatos, os 4 critérios de ranking, altura, calibração, XP e as decisões com várias quests.
+O mundo antigo, pela tela, continua lá: botão Attack, quadro com 4 ofertas, mobs que batem de perto e outro jogador.
 
-Também passaram `luau-compile` e `luau-analyze` sem avisos (fora as globais do executor).
+Resultado: **84 de 84 testes passaram em 12 execuções seguidas**. Destaques do ciclo de 4 minutos pelo sistema do jogo:
+- 229 a 246 golpes acertaram de cima, sem nenhum erro, e 77 a 82 mobs morreram.
+- As 3 primeiras quests pegas foram as 3 melhores por XP/abate. O hub ficou com 3 ativas e nunca pegou a de nível alto nem a de coletar.
+- 18 a 20 quests foram completadas, sem nenhum pedido recusado pelo quadro.
+- **0 de dano** levado, voando em pé acima dos mobs.
+- **Sem o gancho**, de cima errava, como na v5 no jogo. O hub passou sozinho a bater de lado (v4) e voltou a acertar (21 a 36 golpes em 1 minuto), sem marcar o ataque como quebrado.
+- Os testes antigos pela tela continuam passando: 3 melhores ofertas, 17 a 18 quests, altura automática, calibração, XP/h, mob disputado, parar por tempo e por mortes, modo leve e migração de perfil.
 
-**O que a simulação NÃO prova:** ela não é o Roblox. **Nada foi testado dentro do jogo.** Não se sabe ainda:
-- se o jogo deixa 3 quests (foi o que você disse; o hub respeita o que o quadro aceitar);
+`luau-compile` passou e `luau-analyze` não deu avisos (fora as globais do executor).
+
+**O que a simulação NÃO prova:** ela não é o Roblox, e os sistemas do jogo nela são imitações escritas a partir do script público. **Nada foi testado dentro do jogo.** Não se sabe ainda:
+- se o seu executor consegue usar `require` nos módulos do jogo (a aba Combate > "Sistema do jogo" mostra isso);
+- se o servidor aceita golpes com o alcance do gancho (12 st por padrão);
+- se o jogo deixa 3 quests (foi o que você disse; pelo sistema do jogo, o hub usa o limite que o próprio jogo informa);
 - o texto real das ofertas no quadro (se não tiver número de XP/abates, ele aceita na ordem em que aparecem);
 - até que altura o golpe do jogo acerta (a altura automática procura isso sozinha);
 - qual é o cooldown real do servidor (a calibração mede isso na primeira sessão);

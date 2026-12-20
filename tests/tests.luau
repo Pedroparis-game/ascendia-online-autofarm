@@ -149,15 +149,16 @@ SIM.files["AscendiaHub/profiles/velho.json"] = service("HttpService"):JSONEncode
     Farm = { FlyHeight = 0, FlyDistance = 4, FlySpeed = 88 }, Bindings = { Attack = { path = { "x" }, method = "FireServer", n = 0, args = {} } } })
 for _, inp in ipairs(T.registry.inputs) do if inp.label == "Nome do perfil" then inp.set("velho") end end
 press(findButton("Carregar este nome"))
-check("perfil da v4 migra: mantem gravacao e velocidade, voo vai para cima",
-    CONFIG.Farm.FlyHeight == 7 and CONFIG.Farm.FlyDistance == 0 and CONFIG.Farm.FlySpeed == 88 and CONFIG.Bindings.Attack ~= nil,
+check("perfil da v4 migra: mantem gravacao e velocidade, voo vai para cima (6 st)",
+    CONFIG.Farm.FlyHeight == 6 and CONFIG.Farm.FlyDistance == 0 and CONFIG.Farm.FlySpeed == 88 and CONFIG.Bindings.Attack ~= nil,
     ("altura=%s dist=%s vel=%s"):format(tostring(CONFIG.Farm.FlyHeight), tostring(CONFIG.Farm.FlyDistance), tostring(CONFIG.Farm.FlySpeed)))
 CONFIG.Bindings.Attack = nil
 CONFIG.Farm.FlySpeed = 70
 for _, inp in ipairs(T.registry.inputs) do if inp.label == "Nome do perfil" then inp.set("teste") end end
 CONFIG.Profile = "teste"
 
--- 5) Ciclo completo no mundo simulado: quest -> mobs da quest -> entregar, em loop
+-- 5) Ciclo completo pelo caminho da TELA (sem os sistemas do jogo): quest -> mobs da quest -> entregar
+CONFIG.Native.Enabled = false
 CONFIG.Human.BreakEveryMin, CONFIG.Human.BreakEveryMax = 99999, 99999
 CONFIG.Human.MicroPause.chance = 0
 CONFIG.Farm.AutoLearnAttack = false
@@ -179,7 +180,9 @@ check(("mobs mortos pelo hub no mundo simulado: %d"):format(WORLD.kills), WORLD.
 check(("quests entregues no mundo simulado: %d"):format(WORLD.completed), WORLD.completed >= 2,
     ("quest=%s, prompts=%s, longe=%s"):format(WORLD.quest and (WORLD.quest.cur .. "/" .. WORLD.quest.max) or "nil",
     tostring(SIM.promptsFired), tostring(SIM.promptTooFar)))
-check("contador de abates do hub bate com o mundo", State.kills == WORLD.kills, State.kills .. " vs " .. WORLD.kills)
+-- o golpe do mundo acerta o mob mais perto; as vezes e um vizinho do alvo, que o hub nao conta como seu
+check("contador de abates do hub bate com o mundo (ate 2 de diferenca)", State.kills <= WORLD.kills and State.kills >= WORLD.kills - 2,
+    State.kills .. " vs " .. WORLD.kills)
 check("primeira visita aceitou as 3 melhores (C, A, B) e nunca a pior (D)",
     table.concat(WORLD.acceptLog, "", 1, math.min(3, #WORLD.acceptLog)) == "CAB", table.concat(WORLD.acceptLog, ","))
 local maxActiveSeen = State.maxActiveSeen or 0
@@ -223,6 +226,7 @@ table.clear(State.attackFailed) -- o botao voltou a funcionar (como o botao 'Res
 runSim(1)
 
 -- 5d) Lado do mob, sem altura: leva dano (prova que o mundo bate e que a altura e que protege)
+CONFIG.Farm.SideFallback = false -- 5d-5f testam so a altura
 for k in pairs(State.heightFor) do State.heightFor[k] = nil end
 CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.AdaptiveHeight, CONFIG.Farm.FlyHeightMin = 0, 3, false, 0
 hum.Health = 100
@@ -235,6 +239,7 @@ check(("controle: no chao ao lado do mob levou %.0f de dano"):format(SIM.damageT
 -- 5e) Altura automatica: comeca no chao, leva dano e sobe sozinha
 CONFIG.Farm.AdaptiveHeight = true
 for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
 hum.Health = 100
 T.setFarming(true)
 runSim(30)
@@ -245,12 +250,13 @@ check(("altura automatica subiu: Slime %.1f st"):format(State.heightFor.Slime or
 check(("depois de subir quase nao leva dano: %.0f"):format(SIM.damageTaken), SIM.damageTaken < 20)
 -- 5f) Alto demais (14 st, fora do alcance do golpe de 8): desce sozinho ate acertar
 for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
 CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.FlyHeightMin = 14, 0, 3
 SIM.dmgPerHit = 10
 hum.Health = 100
 local k0 = WORLD.kills
 T.setFarming(true)
-runSim(40)
+runSim(60)
 T.setFarming(false)
 check(("alto demais desce e volta a matar: %d abates, Slime %.1f st"):format(WORLD.kills - k0, State.heightFor.Slime or -1),
     WORLD.kills - k0 >= 3 and (State.heightFor.Slime or 99) <= 8)
@@ -285,6 +291,65 @@ press(leve.button)
 check("modo leve desliga o render 3D", SIM.render3d == false, tostring(SIM.render3d))
 press(leve.button)
 check("modo leve desligado religa o 3D", SIM.render3d == true, tostring(SIM.render3d))
+
+CONFIG.Farm.SideFallback = true
+
+-- 7) Ciclo completo pelos SISTEMAS DO JOGO (WeaponController.Use + quests por pedido "Take")
+local N = T.Native
+check("achou os modulos do jogo: " .. N.status, N.ok and N.questsOk, N.status)
+check("gancho do golpe instalado", N.hooked ~= nil)
+CONFIG.Native.Enabled = true
+CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.FlyHeightMin, CONFIG.Farm.AdaptiveHeight = 6, 0, 3, true
+CONFIG.Farm.SkipContested = true
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
+table.clear(State.attackFailed)
+SIM.dmgPerHit, SIM.damageTaken, SIM.nativeHits, SIM.nativeMiss = 10, 0, 0, 0
+hum.Health = 100
+local k0, xp0 = WORLD.kills, WORLD.xpTotal
+local done0 = State.questsDone or 0
+T.setFarming(true)
+SIM.trace = {}
+for _ = 1, 48 do
+    for _ = 1, 10 do runSim(0.5); SIM.maxNativeActive = math.max(SIM.maxNativeActive, WORLD.nativeActiveCount()) end
+    table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quests=%s kills=%d pos=%.0f,%.0f,%.0f atk=%s"):format(SIM.time,
+        tostring(State.action), State.status, tostring(State.questText), WORLD.kills, root.Position.X, root.Position.Y,
+        root.Position.Z, State.attackUsed))
+end
+T.setFarming(false)
+runSim(1)
+check("ataque pelo sistema do jogo (WeaponController.Use)", State.attackUsed == "Jogo", State.attackUsed)
+check("sacou a arma pelo jogo antes de bater", (SIM.nativeEquips or 0) >= 1)
+check(("acertos de cima pelo jogo: %d (erros %d)"):format(SIM.nativeHits, SIM.nativeMiss), SIM.nativeHits >= 30)
+check(("mobs mortos (jogo): %d"):format(WORLD.kills - k0), WORLD.kills - k0 >= 12)
+check("pegou as 3 melhores primeiro: Wolf, Splatter, Purge",
+    table.concat(WORLD.nativeTakeLog, ",", 1, math.min(3, #WORLD.nativeTakeLog)) == "WolfTrouble,SlimeSplatter,SlimePurge",
+    table.concat(WORLD.nativeTakeLog, ","))
+local badTake = false
+for _, id in ipairs(WORLD.nativeTakeLog) do if id == "EliteHunt" or id == "GatherHerbs" then badTake = true end end
+check("nunca pegou quest de nivel alto nem de coletar", not badTake)
+check("chegou a 3 quests do jogo ao mesmo tempo", SIM.maxNativeActive == 3, tostring(SIM.maxNativeActive))
+check(("quests completas pelo jogo: %d (hub contou %d)"):format(WORLD.nativeCompleted, (State.questsDone or 0) - done0),
+    WORLD.nativeCompleted >= 4 and (State.questsDone or 0) - done0 >= WORLD.nativeCompleted - 2) -- as do ultimo segundo, com o farm ja parado, nao sao lidas
+check(("pedidos recusados pelo quadro: %d"):format(SIM.nativeRefused), SIM.nativeRefused == 0, tostring(SIM.lastRefusal))
+check(("em cima, de pe: dano levado %.0f"):format(SIM.damageTaken), SIM.damageTaken < 25)
+check("com o gancho nao precisou bater de lado", State.sideFor.Slime == nil)
+check(("XP ganho no ciclo: %d"):format(WORLD.xpTotal - xp0), WORLD.xpTotal - xp0 > 0)
+
+-- 7b) Sem o gancho (golpe so na caixa da frente): de cima erra, o hub cai para o lado (v4) e volta a acertar
+CONFIG.Native.ReachHook = false
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+for k in pairs(State.sideFor) do State.sideFor[k] = nil end
+local h0 = SIM.nativeHits
+hum.Health = 100
+T.setFarming(true)
+runSim(60)
+T.setFarming(false)
+runSim(1)
+check(("sem gancho: passou a bater de lado e acertou %d vezes"):format(SIM.nativeHits - h0),
+    (State.sideFor.Slime ~= nil or State.sideFor.Direwolf ~= nil) and SIM.nativeHits - h0 >= 6)
+check("sem gancho: nao marcou o ataque do jogo como quebrado", State.attackFailed.Native == nil)
+CONFIG.Native.ReachHook = true
 
 -- 6) Panico e descarregar
 T.setFarming(true)

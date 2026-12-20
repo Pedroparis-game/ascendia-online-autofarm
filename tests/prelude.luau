@@ -142,7 +142,7 @@ local PARENTS = {
     Workspace = "Model", TextButton = "GuiButton", ImageButton = "GuiButton", GuiButton = "GuiObject",
     TextLabel = "GuiObject", TextBox = "GuiObject", Frame = "GuiObject", ScrollingFrame = "GuiObject", ImageLabel = "GuiObject",
     GuiObject = "GuiBase2d", ScreenGui = "LayerCollector", BillboardGui = "LayerCollector", LayerCollector = "GuiBase2d",
-    GuiBase2d = "Instance", IntValue = "ValueBase", NumberValue = "ValueBase", StringValue = "ValueBase", ValueBase = "Instance",
+    GuiBase2d = "Instance", ModuleScript = "LuaSourceContainer", LuaSourceContainer = "Instance", Vector3Value = "ValueBase", IntValue = "ValueBase", NumberValue = "ValueBase", StringValue = "ValueBase", ValueBase = "Instance",
 }
 local EVENTS = {
     MouseButton1Click = true, MouseButton2Click = true, MouseButton1Down = true, MouseButton1Up = true, Activated = true,
@@ -455,3 +455,11 @@ local warn = function(...)
     for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
     table.insert(SIM.warns, table.concat(parts, " "))
 end
+
+-- ModuleScripts do jogo simulado: require devolve a tabela guardada em extra.__module
+local function require(m)
+    local d = INST[m]
+    if not d or d.props.ClassName ~= "ModuleScript" then error("require de algo que nao e ModuleScript") end
+    return d.extra.__module
+end
+function methods:GetServerTimeNow() return 1000000 + SIM.time end
