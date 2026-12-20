@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v10 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v11 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 10,
+    Version = 11,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -50,7 +50,7 @@ local DEFAULT_CONFIG = {
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
         TargetPriority = "Nearest", -- "Nearest" (mais perto) | "LowestHP" (menos vida)
         AutoEquip = true,           -- equipa a arma sozinho (Tool da mochila ou botao Unsheathe/Equip)
-        FarmOthersWhenNoQuestMob = true, -- sem mob da quest por perto, bate no que tiver
+        FarmOthersWhenNoQuestMob = false, -- sem mob da quest por perto, bate no que tiver (so vale com Quest.OnlyQuestMobs desligado)
         QuestSearchDistance = 1500, -- ate onde procura o mob da quest
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
         AttackSpeed = "Auto", -- "Normal" (AttackDelay) | "Fast" (FastDelay) | "Auto" (mede o que o servidor aceita)
@@ -85,6 +85,8 @@ local DEFAULT_CONFIG = {
         StuckRetry = 120,     -- s ate tentar de novo uma quest completa que nao soltou bau
         DoneGrace = 2,        -- s que uma quest completa pode sumir sozinha antes de ir entregar
         FocusAfter = 90,      -- s sem progresso numa quest aberta -> vai atras do mob dela (0 = desliga)
+        OnlyQuestMobs = true, -- com quest ligada, so bate nos mobs que as quests ativas pedem
+        FarmWhenNoQuest = false, -- sem nenhuma quest ativa (ex.: quadro sem S/A/B), farma qualquer mob enquanto espera
         MinRank = "B",        -- so pega quests deste rank para cima (ordem S > A > B > C > D > E > F)
         RankFirst = true,     -- ordena pelo rank antes do criterio "Melhor quest"
         AllowLowerRanks = false, -- sem quest do rank minimo disponivel, aceita as de rank menor
@@ -375,6 +377,11 @@ function QuestMachine.decide(o)
             if o.questMobRemembered then return "SEEK_QUEST", "indo onde o mob da quest apareceu" end
         end
     end
+    if o.questEnabled and o.onlyQuest then
+        -- so mobs da quest: outro mob so quando nao ha NENHUMA quest e o usuario pediu para farmar enquanto espera
+        if o.anyMobVisible and #quests == 0 and o.farmNoQuest then return "FARM_ANY", "sem quest: farmando enquanto espera" end
+        return "SEARCH", hasMob and "procurando o mob da quest" or "sem quest ativa"
+    end
     if o.anyMobVisible and (not o.questEnabled or o.farmOthers or not hasMob or (#quests > 0 and open == 0)) then
         return "FARM_ANY", "mob mais proximo"
     end
@@ -589,6 +596,11 @@ local function loadProfile(name)
         data.Version = 9
     end
     if data.Version == 9 then data.Version = 10 end -- v9 -> v10: so campos novos (noclip, teleporte)
+    if data.Version == 10 then
+        -- v10 -> v11: o perfil salvo trazia "bater em outros mobs" ligado; agora so os mobs da quest
+        if type(data.Farm) == "table" then data.Farm.FarmOthersWhenNoQuestMob = nil end
+        data.Version = 11
+    end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1787,10 +1799,21 @@ function Native.installHook()
         local targets = original(character, q, ...)
         Native.count("queries")
         if type(targets) == "table" and #targets > 0 then Native.count("found") end
-        if type(targets) == "table" and State.target then
+        if type(targets) ~= "table" then return targets end
+        if State.target then
             for _, m in ipairs(targets) do
                 if m == State.target then return { m } end
             end
+        end
+        -- so mobs da quest: o golpe nunca acerta outro mob que esteja dentro da caixa
+        if CONFIG.Quest.Enabled and CONFIG.Quest.OnlyQuestMobs and State.questMobs then
+            local out = {}
+            for _, m in ipairs(targets) do
+                if typeof(m) == "Instance" and m:IsA("Model") and table.find(State.questMobs, mobType(m)) then
+                    table.insert(out, m); break
+                end
+            end
+            return out
         end
         return targets
     end
@@ -3328,6 +3351,8 @@ function Flow.farmStep()
         questMobRemembered = mem ~= nil,
         anyMobVisible = scan.general ~= nil,
         farmOthers = CONFIG.Farm.FarmOthersWhenNoQuestMob,
+        onlyQuest = CONFIG.Quest.OnlyQuestMobs,
+        farmNoQuest = CONFIG.Quest.FarmWhenNoQuest,
         chestReady = CONFIG.Quest.CollectChests and Native.questsUsable() and #Native.chests() > 0,
     })
     State.action, State.actionWhy = action, why
@@ -4022,7 +4047,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v10  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v11  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -4644,7 +4669,9 @@ local function runHub()
         toggleP(c, "Aceitar rank menor se faltar", "Desligado: sem S/A/B, so farma mobs", "Quest.AllowLowerRanks")
         dropdownP(c, "Melhor quest", "Desempate dentro do rank", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
             { "Mais XP por abate", "Mais XP", "Menos abates", "Mob mais perto" })
-        toggleP(c, "Bater em outros mobs", "Quando o mob da quest nao esta por perto", "Farm.FarmOthersWhenNoQuestMob")
+        toggleP(c, "So mobs da missao", "Nunca bate em mob que as quests ativas nao pedem", "Quest.OnlyQuestMobs")
+        toggleP(c, "Farmar sem missao", "Sem nenhuma quest ativa, bate em qualquer mob", "Quest.FarmWhenNoQuest")
+        toggleP(c, "Bater em outros mobs", "So vale com 'So mobs da missao' desligado", "Farm.FarmOthersWhenNoQuestMob")
         sliderP(c, "Busca do mob da quest", "Distancia maxima para ir atras", "Farm.QuestSearchDistance", 100, 5000, 50, " st")
         sliderP(c, "Espera entre visitas ao quadro", nil, "Quest.BoardCooldown", 5, 120, 1, " s")
         sliderP(c, "Abates por quest (reserva)", "So se a tela nao mostrar o progresso. 0 = desliga", "Quest.KillsPerCycle", 0, 100, 1)
@@ -5261,7 +5288,7 @@ local function runHub()
         pcall(Native.installRequestWatch)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v10 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v11 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

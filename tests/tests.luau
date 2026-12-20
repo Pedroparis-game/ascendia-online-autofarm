@@ -263,6 +263,7 @@ runSim(1)
 
 -- 5d) Lado do mob, sem altura: leva dano (prova que o mundo bate e que a altura e que protege)
 CONFIG.Farm.SideFallback = false -- 5d-5f testam so a altura
+CONFIG.Quest.OnlyQuestMobs = false -- testes de luta/altura: qualquer mob serve (o filtro de quest tem o teste 13)
 for k in pairs(State.heightFor) do State.heightFor[k] = nil end
 CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.AdaptiveHeight, CONFIG.Farm.FlyHeightMin = 0, 3, false, 0
 hum.Health = 100
@@ -294,8 +295,10 @@ local k0 = WORLD.kills
 T.setFarming(true)
 runSim(60)
 T.setFarming(false)
-check(("alto demais desce e volta a matar: %d abates, Slime %.1f st"):format(WORLD.kills - k0, State.heightFor.Slime or -1),
-    WORLD.kills - k0 >= 3 and (State.heightFor.Slime or 99) <= 8)
+-- so mobs da quest (v11): pode ter descido no Slime ou no Direwolf, conforme as quests ativas
+local hf = State.heightFor.Slime or State.heightFor.Direwolf
+check(("alto demais desce e volta a matar: %d abates, altura %.1f st"):format(WORLD.kills - k0, hf or -1),
+    WORLD.kills - k0 >= 3 and (hf or 99) <= 8)
 CONFIG.Farm.FlyHeight = 7
 runSim(1)
 
@@ -331,6 +334,7 @@ check("modo leve desligado religa o 3D", SIM.render3d == true, tostring(SIM.rend
 CONFIG.Farm.SideFallback = true
 
 CONFIG.Farm.Position = "Auto"
+CONFIG.Quest.OnlyQuestMobs = true
 -- 7) Ciclo completo pelos SISTEMAS DO JOGO (WeaponController.Use + quests por pedido "Take")
 local N = T.Native
 check("achou os modulos do jogo: " .. N.status, N.ok and N.questsOk, N.status)
@@ -565,6 +569,7 @@ do
     runSim(1)
     CONFIG.Quest.MinRank, CONFIG.Quest.AllowLowerRanks = "B", false
 
+    CONFIG.Quest.OnlyQuestMobs = false -- daqui ate o teste 12: luta e movimento, qualquer mob serve
     -- posicao embaixo do mob: acerta pelo jogo e nao apanha
     CONFIG.Farm.Position = "Below"
     local h0, d0 = SIM.nativeHits, SIM.damageTaken
@@ -689,6 +694,48 @@ do
     CONFIG.Farm.MoveMode = "Fly"
 end
 
+-- 13) v11: so bate nos mobs que as quests ativas pedem
+CONFIG.Quest.OnlyQuestMobs = true
+do
+    local base = { questEnabled = true, onlyQuest = true, boardReady = true, maxActive = 3, anyMobVisible = true,
+        authoritative = true, occupied = 3, boardFull = true }
+    local function with(t) local o = table.clone(base) for k, v in pairs(t) do o[k] = v end return o end
+    check("so missao: mob da quest longe e outro mob perto -> nao bate no outro",
+        QM.decide(with({ quests = { { cur = 0, max = 3 } }, questMobs = { "Slime" } })) == "SEARCH")
+    check("so missao: todas completas -> nao farma outros", QM.decide(with({ quests = { { cur = 3, max = 3 } },
+        questMobs = {}, boardReady = false })) == "SEARCH")
+    check("so missao: sem quest e 'farmar sem missao' desligado -> espera", QM.decide(with({ quests = {}, boardFull = true })) == "SEARCH")
+    check("so missao: sem quest e 'farmar sem missao' ligado -> farma", QM.decide(with({ quests = {}, farmNoQuest = true })) == "FARM_ANY")
+    check("so missao desligado + bater em outros: comportamento antigo", QM.decide(with({ onlyQuest = false, farmOthers = true, quests = { { cur = 0, max = 3 } },
+        questMobs = { "Slime" } })) == "FARM_ANY")
+
+    -- mundo: Boars (nenhuma quest pede) colados nos Slimes; o hub nunca pode matar um Boar
+    CONFIG.Native.Enabled, CONFIG.Native.ReachHook = true, true
+    CONFIG.Farm.Position = "Auto"
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    State.boardFull, State.nextBoardVisit = false, 0
+    local boars = {}
+    for i = 1, 3 do table.insert(boars, WORLD.spawnMob("Boar", Vector3.new(66 + i * 8, 3, 43))) end
+    table.insert(boars, WORLD.spawnMob("Boar", Vector3.new(-30, 3, 18))) -- um perto do quadro
+    local boarKills0, k13 = WORLD.killsByKind.Boar or 0, WORLD.kills
+    hum.Health = 100
+    T.setFarming(true)
+    runSim(120)
+    T.setFarming(false)
+    runSim(1)
+    check(("so missao: matou %d mobs da quest e %d Boars (nenhuma quest pede Boar)"):format(
+        WORLD.kills - k13 - ((WORLD.killsByKind.Boar or 0) - boarKills0), (WORLD.killsByKind.Boar or 0) - boarKills0),
+        (WORLD.killsByKind.Boar or 0) - boarKills0 == 0 and WORLD.kills - k13 >= 6)
+    local boarHit = false
+    for _, b in ipairs(boars) do
+        local h = b:FindFirstChildOfClass("Humanoid")
+        if b.Parent and h and h.Health < h.MaxHealth then boarHit = true end
+    end
+    check("so missao: nenhum Boar levou golpe", not boarHit)
+    for _, b in ipairs(boars) do WORLD.mobs[b] = nil; b:Destroy() end
+end
+
+CONFIG.Quest.OnlyQuestMobs = false
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
 CONFIG.Native.Enabled = false
 attackBtn.Visible = false

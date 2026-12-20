@@ -257,6 +257,7 @@ function WORLD.damageMob(best)
     end
 end
 WORLD.killsByKind = {}
+WORLD.spawnMob = spawnMob
 WORLD.home = setmetatable({}, { __mode = "k" })
 SIM.render3d = true
 INST[service("RunService")].extra.Set3dRenderingEnabled = function(_, v) SIM.render3d = v end

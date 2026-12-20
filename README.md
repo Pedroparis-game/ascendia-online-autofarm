@@ -1,4 +1,4 @@
-# Ascendia Hub v10 (Ascendia Online, Roblox)
+# Ascendia Hub v11 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,17 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v11 (só os mobs da missão)
+
+Com a quest ligada, o hub agora **só bate nos mobs que as quests ativas pedem**. Ele batia em outros mobs por três caminhos, e os três foram fechados:
+- **"Bater em outros mobs"** vinha **ligado** por padrão, e os perfis salvos guardavam isso ligado. Agora vem desligado, e o perfil antigo é migrado.
+- A **decisão do farm** passava a bater no mob mais perto quando todas as quests estavam completas ou quando o mob da quest não estava à vista. Agora ele procura o mob da quest (memória e pontos de spawn do jogo) ou espera.
+- A **caixa do golpe** do jogo podia acertar outro mob que estivesse dentro dela. O gancho agora devolve só o alvo atual ou outro mob da quest, nunca um mob que nenhuma quest pede.
+
+Sem **nenhuma** quest ativa (por exemplo, quando o quadro não tem S/A/B no seu nível), o hub fica parado esperando. Para ele farmar qualquer mob enquanto espera, ligue **Quest > Farmar sem missão**. Para voltar ao jeito antigo, desligue **Quest > Só mobs da missão**.
+
+Simulação: **144 de 144 testes passaram em 5 execuções seguidas**. No teste novo, Boars, que nenhuma quest pede, ficaram colados nos Slimes e perto do quadro. Em 2 minutos, o hub matou 14 mobs da quest e **nenhum Boar levou golpe**. **Não testado no jogo.**
 
 ## Novidades da v10 (travava em paredes)
 
