@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v16 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v17 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 16,
+    Version = 17,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -36,6 +36,9 @@ local DEFAULT_CONFIG = {
         AutoLearnAttack = true, -- grava sozinho o remote de ataque na primeira luta (precisa de hookmetamethod)
         WeaponName = nil,
         TargetTimeout = 35,
+        BossTimeout = 600, -- s maximos numa luta contra boss (o normal desiste em TargetTimeout)
+        BossCovered = true, -- contra boss: fica embaixo do chao, so com o golpe alcancando (fora do alcance dele)
+        CoverDepth = 2,     -- st extras abaixo do chao na posicao protegida
         MoveMode = "Fly",  -- "Fly" (voa direto, atravessando paredes) | "Teleport" (saltos/instantaneo) | "Walk" (Pathfinding)
         FlySpeed = 70,     -- studs/s (nao e teleporte; ~4x a caminhada padrao)
         FlyDistance = 0,   -- distancia horizontal do mob enquanto bate (0 = bem em cima)
@@ -66,7 +69,9 @@ local DEFAULT_CONFIG = {
     Buff = {
         Enabled = true,   -- aperta a tecla do modo forte (pedido do usuario: tecla H) durante as missoes
         Key = "H",
-        When = "Quest",   -- "Quest" (qualquer missao em andamento) | "Combat" (so batendo no mob da missao)
+        When = "Combat",  -- "Combat" (liga na luta e desliga fora dela) | "Quest" (ligado com qualquer missao em andamento)
+        OffAfter = 3,     -- s sem lutar para desligar (modo "Combat"; poupa o medidor do modo)
+        UseKey = true,    -- sem habilidade de modo conhecida do jogo: usa a tecla
         Retry = 8,        -- s entre tentativas quando o modo nao ligou (cooldown/recurso)
         BlindRetry = 60,  -- s entre apertos quando o hub ainda nao sabe ler se o modo esta ligado
         ActiveAttr = nil, -- atributo que fica true com o modo ligado (aprendido no primeiro aperto)
@@ -745,6 +750,11 @@ local function loadProfile(name)
         data.Version = 15
     end
     if data.Version == 15 then data.Version = 16 end -- v15 -> v16: so campos novos (modo da tecla H)
+    if data.Version == 16 then
+        -- v16 -> v17: modo forte agora liga na luta e desliga fora dela (pedido do usuario)
+        if type(data.Buff) == "table" then data.Buff.When = nil end
+        data.Version = 17
+    end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1461,6 +1471,12 @@ local function flyStep(dt)
         end
         if Fly.side then -- modo de lado (v4): no nivel do mob, a SideDistance dele
             goal = r.Position + Fly.offsetDir * CONFIG.Farm.SideDistance
+        elseif Fly.below and Fly.covered then -- boss: corpo inteiro embaixo do chao, golpe ainda alcancando
+            if not Fly.coverAt or os.clock() - Fly.coverAt > 0.25 or Fly.coverFor ~= r then
+                Fly.coverAt, Fly.coverFor = os.clock(), r
+                Fly.coverGoal = Fly.coverPoint(r, char, root)
+            end
+            goal = Vector3.new(r.Position.X, Fly.coverGoal.Y, r.Position.Z)
         elseif Fly.below then -- embaixo do mob, fora do alcance do golpe dele
             goal = r.Position - Vector3.new(0, CONFIG.Farm.BelowDepth, 0)
         else
@@ -1585,6 +1601,47 @@ function Flow.highRoute(here, there, alive)
         if not Flow.flyLeg(wp, alive, 25) then break end
     end
     return true
+end
+
+-- Altura da posicao protegida contra boss (pura): abaixo do chao o corpo inteiro (clearance = topo do corpo
+-- acima do root), e abaixo do fundo do boss; mas nunca mais longe do que o golpe alcanca (reach).
+function QuestMachine.coverY(bottomY, groundY, clearance, depth, extra, mobY, reach)
+    local y = bottomY - depth - extra
+    if groundY then y = math.min(y, groundY - clearance - extra) end
+    return math.max(y, mobY - reach)
+end
+
+-- Ponto protegido embaixo do boss: chao por raycast (ignorando o boss e os mobs), corpo medido uma vez.
+function Fly.coverPoint(mobRoot, char, root)
+    local model = mobRoot.Parent
+    local bottom = mobRoot.Position.Y - 3
+    pcall(function()
+        local cf, size = model:GetBoundingBox()
+        bottom = cf.Position.Y - size.Y / 2
+    end)
+    if Fly.bodyFor ~= char then
+        Fly.bodyFor, Fly.bodyClear = char, 3.5
+        pcall(function()
+            local cf, size = char:GetBoundingBox()
+            Fly.bodyClear = math.max(1, cf.Position.Y + size.Y / 2 - root.Position.Y) + 0.5
+        end)
+    end
+    local g
+    if RaycastParams then
+        pcall(function()
+            local params = Flow.rayParams()
+            local skip = params.FilterDescendantsInstances
+            table.insert(skip, model)
+            params.FilterDescendantsInstances = skip
+            local p = mobRoot.Position
+            local hit = workspace:Raycast(Vector3.new(p.X, p.Y + 60, p.Z), Vector3.new(0, -400, 0), params)
+            g = hit and hit.Position.Y or nil
+        end)
+    end
+    State.coverGround = g
+    local y = QuestMachine.coverY(bottom, g, Fly.bodyClear, CONFIG.Farm.CoverDepth, Fly.coverExtra or 0,
+        mobRoot.Position.Y, math.max(CONFIG.Native.Reach - 0.5, 3))
+    return Vector3.new(mobRoot.Position.X, y, mobRoot.Position.Z)
 end
 
 -- Ponto n da espiral de busca em volta de 'anchor' (aneis de 'step' st, 6 pontos por anel). Pura.
@@ -2036,6 +2093,7 @@ function Native.init()
     Native.Mobs = nativeRequire(mods, { "Data", "Mobs" }) -- GetByName(mob).boss/.miniboss (script publico)
     Native.Weapons = nativeRequire(mods, { "Data", "Weapons" }) -- GetByName(arma) -> perfil (script publico)
     Native.SkillData = nativeRequire(mods, { "Data", "Skills" }) -- Get(id).ToggleAttribute (script publico)
+    Native.SkillsCtl = nativeRequire(mods, { "Controllers", "Skills" }) -- Cast/Has/GetCooldown/CanAfford (script publico)
     Native.Net = nativeRequire(mods, { "Packages", "NetRay" })
     Native.ok = Native.Weapon ~= nil and type(Native.Weapon.Use) == "function"
     local q, net = Native.Quests, Native.Net
@@ -2395,12 +2453,26 @@ function QuestMachine.flippedOn(before, after)
     return found
 end
 
-function Native.buffTick(want)
+function Native.buffTick(quest, combat, idle)
     local B = CONFIG.Buff
     if not B.Enabled then State.buffStatus = "desligado"; return end
     local active, attr = Native.buffActive()
-    if active then State.buffStatus = ("ligado (%s)"):format(attr); return end
-    if not want then State.buffStatus = "esperando missao" .. (B.When == "Combat" and " e luta" or ""); return end
+    local want = QuestMachine.buffDesired({ active = active == true, combat = combat, idle = idle, quest = quest,
+        when = B.When, offAfter = B.OffAfter, ready = true, meterOk = true })
+    if active then
+        -- desliga com a mesma tecla, mas so quando SABE que esta ligado (estado lido) e parou de lutar
+        if not want and os.clock() >= (Native.buffNext or 0) then
+            pressKey(B.Key)
+            State.buffPresses = (State.buffPresses or 0) + 1
+            State.buffOffs = (State.buffOffs or 0) + 1
+            Native.buffNext = os.clock() + 2
+            State.buffStatus = "desligando (fora da luta)"
+            return
+        end
+        State.buffStatus = ("ligado (%s)"):format(attr)
+        return
+    end
+    if not want then State.buffStatus = "esperando " .. (B.When == "Combat" and "a luta da missao" or "missao"); return end
     if os.clock() < (Native.buffNext or 0) then return end
     local before = Native.boolSnapshot()
     pressKey(B.Key)
@@ -2429,14 +2501,81 @@ function Native.buffTick(want)
         State.buffStatus = ("apertei %s, mas nao sei ler se ligou; de novo em %ds"):format(B.Key, B.BlindRetry)
     end
 end
-function Native.buffLoop()
-    while State.running do
-        local want = false
-        if State.farming and CONFIG.Quest.Enabled then
-            for _, q in ipairs(State.questList or {}) do if q.cur < q.max then want = true end end
-            if CONFIG.Buff.When == "Combat" then want = want and State.action == "FARM_QUEST" end
+-- Decide ligar/desligar um modo (pura). o = { active, combat, idle, quest, when, offAfter, ready, meterOk, unsafeOff }
+function QuestMachine.buffDesired(o)
+    if o.active then
+        if o.unsafeOff then return true end -- desligar custaria vida demais agora
+        if o.when == "Quest" then return o.quest end
+        return o.combat or o.idle < o.offAfter
+    end
+    local want = (o.when == "Quest") and o.quest or (o.quest and o.combat)
+    return want and o.ready and o.meterOk
+end
+
+-- Modos do proprio jogo (Skills.Cast): liga na luta, desliga quando para de lutar. Retorna quantos o jogador tem.
+Native.buffState = {}
+function Native.nativeBuffTick(quest, combat, idle)
+    local S, D = Native.SkillsCtl, Native.SkillData
+    if type(S) ~= "table" or type(S.Cast) ~= "function" or type(D) ~= "table" or type(D.Get) ~= "function" then return 0 end
+    local char, hum = getCharacter()
+    if not char then return 0 end
+    local owned, parts = 0, {}
+    for _, id in ipairs(Native.BUFF_IDS) do
+        local okH, has = pcall(S.Has, id)
+        local okD, def = pcall(D.Get, id)
+        if okH and has and okD and type(def) == "table" and type(def.ToggleAttribute) == "string" then
+            owned += 1
+            local e = Native.buffState[id] or {}
+            Native.buffState[id] = e
+            local active = char:GetAttribute(def.ToggleAttribute) == true
+            if id == "DemonMark" then active = active and char:GetAttribute("StandOut") == id end
+            if e.pending and (active == e.pending.on or os.clock() > e.pending.untilT) then e.pending = nil end
+            local cd = select(2, pcall(S.GetCooldown, id))
+            local afford = select(2, pcall(S.CanAfford, id))
+            local disabled = type(S.IsDisabled) == "function" and select(2, pcall(S.IsDisabled, id)) == true
+            local meterOk = true
+            local t, mx = LocalPlayer:GetAttribute(def.MeterTime or ""), LocalPlayer:GetAttribute(def.MeterMax or "")
+            if id == "KarmaAwakening" then
+                meterOk = type(t) == "number" and type(mx) == "number" and t >= math.max(def.MinTime or 0, mx * 0.5)
+            elseif id == "DemonMark" then
+                meterOk = type(t) == "number" and t >= (def.MeterMin or 0) and char:GetAttribute("StandOut") == nil
+            end
+            local hp = hum.Health / math.max(1, hum.MaxHealth)
+            local desired = QuestMachine.buffDesired({ active = active, combat = combat, idle = idle, quest = quest,
+                when = CONFIG.Buff.When, offAfter = CONFIG.Buff.OffAfter,
+                ready = (tonumber(cd) or 0) <= 0 and afford ~= false and not disabled, meterOk = meterOk,
+                unsafeOff = (def.OffCost or 0) > 0 and hp <= (def.OffCost or 0) + 0.05 })
+            if desired ~= active and not e.pending and os.clock() >= (e.next or 0) and (tonumber(cd) or 0) <= 0 then
+                e.pending, e.next = { on = desired, untilT = os.clock() + 5 }, os.clock() + 2
+                local ok = pcall(S.Cast, id)
+                State.buffCasts = (State.buffCasts or 0) + 1
+                if desired then State.buffActivations = (State.buffActivations or 0) + 1 else State.buffOffs = (State.buffOffs or 0) + 1 end
+                if not ok then e.pending = nil end
+            end
+            table.insert(parts, ("%s %s"):format(tostring(def.Name or id), active and "LIGADO" or "desligado"))
         end
-        local ok, err = pcall(Native.buffTick, want)
+    end
+    if owned > 0 then State.buffStatus = table.concat(parts, " | ") end
+    return owned
+end
+
+function Native.buffLoop()
+    pcall(function() if setthreadidentity then setthreadidentity(2) end end)
+    while State.running do
+        local quest = false
+        if State.farming and CONFIG.Quest.Enabled then
+            for _, q in ipairs(State.questList or {}) do if q.cur < q.max then quest = true end end
+        end
+        -- missao "em andamento" com folga de OffAfter s: a lista some por instantes entre entregar e pegar
+        if quest then Native.questSeenAt = os.clock() end
+        quest = quest or (State.farming and os.clock() - (Native.questSeenAt or -1e9) < CONFIG.Buff.OffAfter + 2)
+        local idle = os.clock() - (State.fightingAt or -1e9)
+        local combat = State.farming and idle < 1
+        local ok, err = pcall(function()
+            if not CONFIG.Buff.Enabled then State.buffStatus = "desligado"; return end
+            local owned = Native.nativeBuffTick(quest, combat, idle)
+            if owned == 0 and CONFIG.Buff.UseKey then Native.buffTick(quest, combat, idle) end
+        end)
         if not ok then State.buffStatus = "erro: " .. tostring(err) end
         task.wait(0.5)
     end
@@ -3609,6 +3748,12 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
     -- posicao que funcionou para este tipo de mob (lembrada por 2 min)
     local remembered = State.belowFor and State.belowFor[base]
     Fly.below = not Fly.side and (wantBelow() or (remembered ~= nil and os.clock() - remembered < 120))
+    -- boss: embaixo do chao (posicao protegida), sem trocar para o lado e sem desistir em TargetTimeout
+    local bossFight = Native.isBossMob(base) or isBoss(model, mobHum)
+    Fly.covered = Fly.air() and bossFight and f.BossCovered
+    Fly.coverExtra = 0
+    if Fly.covered then Fly.side, Fly.below = false, true end
+    State.bossFight = bossFight and model or nil
     State.target = model
     while farmAlive() do
         local char, hum, root = getCharacter()
@@ -3624,6 +3769,12 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
         end
         -- levamos dano parado em cima do mob: sobe (no maximo a cada 1,5 s)
         local inFlyAttack = Fly.air() and (mobRoot.Position - root.Position).Magnitude <= attackRange()
+        if hum.Health < myLast - 0.01 and Fly.covered and os.clock() - lastHurtAdapt > 1.5 then
+            -- levou dano na posicao protegida: desce mais (o golpe ainda alcanca: limitado pelo alcance)
+            lastHurtAdapt = os.clock()
+            Fly.coverExtra = math.min((Fly.coverExtra or 0) + 2, 12)
+            State.coverHurts = (State.coverHurts or 0) + 1
+        end
         if hum.Health < myLast - 0.01 and inFlyAttack and not Fly.side and not Fly.below and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
             lastHurtAdapt = os.clock()
             hurtHere = true
@@ -3639,7 +3790,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             end
             return
         end
-        if os.clock() - t0 > f.TargetTimeout then return end
+        if os.clock() - t0 > (bossFight and f.BossTimeout or f.TargetTimeout) then return end
         if healthPercent(hum) < CONFIG.Safety.LowHealthPercent then return end
         local dist = (mobRoot.Position - root.Position).Magnitude
         if dist > (maxDist or f.MaxTargetDistance) + 20 then return end
@@ -3649,7 +3800,8 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
         else
             if Fly.air() then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
             autoLearnAttack()
-            State.status = "Atacando " .. base
+            State.fightingAt = os.clock()
+            State.status = (Fly.covered and "Atacando o boss %s (protegido embaixo)" or "Atacando %s"):format(base)
             -- so mede quando o metodo atual ja tirou vida (metodo quebrado daria dano 0 em tudo)
             if lastSwing and damaged then calibFeed(math.max(lost, 0), os.clock() - lastSwing) end
             lastSwing = os.clock()
@@ -3673,7 +3825,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 State.belowFor[base] = os.clock()
                 methodStart = os.clock()
                 notify(("De cima nao acertou %s; tentando por baixo."):format(base))
-            elseif Fly.air() and f.SideFallback and not Fly.side and os.clock() - methodStart > 3 then
+            elseif Fly.air() and f.SideFallback and not Fly.side and not Fly.covered and os.clock() - methodStart > 3 then
                 Fly.below = false
                 if State.belowFor then State.belowFor[base] = nil end
                 -- nem na altura minima acertou: tenta de lado, no chao (como a v4), antes de culpar o metodo
@@ -3695,8 +3847,8 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 notify("Ataque por " .. method .. " nao tirou vida; trocando de metodo.")
                 currentMethod = nil
                 Fly.height = heightFor(base)
-                Fly.side = wantSide() -- metodo novo: volta a posicao padrao
-                Fly.below = wantBelow()
+                Fly.side = wantSide() and not Fly.covered -- metodo novo: volta a posicao padrao
+                Fly.below = wantBelow() or Fly.covered
                 State.sideFor[base] = nil
             end
             useSkills(model)
@@ -4835,7 +4987,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v16  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v17  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -5629,15 +5781,28 @@ local function runHub()
         button(c, "Esquecer pedido de equipar", function() CONFIG.Native.EquipLearned = nil; Native.equipReq = nil; markDirty() end, "plain")
     end
     do
+        local c = card(pCombat, "Boss")
+        toggleP(c, "Protegido embaixo do chao", "Fica abaixo do chao sob o boss, so o golpe alcanca", "Farm.BossCovered")
+        sliderP(c, "Profundidade extra", "Mais fundo = mais seguro (limitado pelo alcance)", "Farm.CoverDepth", 0, 10, 0.5, " st")
+        sliderP(c, "Tempo maximo na luta", nil, "Farm.BossTimeout", 60, 1800, 30, " s")
+        info(c, function()
+            return ("Luta com boss: %s | chao lido: %s\nDano levado protegido: %d vezes (desce mais a cada um)"):format(
+                State.bossFight and mobType(State.bossFight) or "nenhuma", State.coverGround and ("y " .. math.floor(State.coverGround)) or "?",
+                State.coverHurts or 0)
+        end)
+    end
+    do
         local c = card(pCombat, "Modo forte (tecla)")
         toggleP(c, "Ligar o modo nas missoes", "Aperta a tecla so com o modo desligado", "Buff.Enabled")
         input(c, "Tecla do modo", "Ex.: H", function() return CONFIG.Buff.Key end,
             function(t) t = string.upper(t or ""); if t ~= "" and Enum.KeyCode[t] then CONFIG.Buff.Key = t; markDirty() end end, "H")
-        dropdownP(c, "Quando ligar", nil, "Buff.When", { "Quest", "Combat" }, { "Missao em andamento", "So batendo no mob" })
+        dropdownP(c, "Quando ligar", nil, "Buff.When", { "Combat", "Quest" }, { "Na luta (desliga fora)", "Com missao em andamento" })
+        sliderP(c, "Desligar sem lutar ha", "Poupa o medidor do modo", "Buff.OffAfter", 1, 30, 1, " s")
+        toggleP(c, "Usar a tecla se preciso", "So quando o jogo nao tem o modo conhecido", "Buff.UseKey")
         sliderP(c, "Tentar de novo (recarga)", "Modo conhecido que nao ligou", "Buff.Retry", 2, 60, 1, " s")
         info(c, function()
-            return ("Modo: %s\nApertos: %d | vezes ligado: %d\nLeitura do estado: %s"):format(State.buffStatus or "-",
-                State.buffPresses or 0, State.buffActivations or 0,
+            return ("Modo: %s\nApertos: %d | ligou: %d | desligou: %d\nLeitura do estado: %s"):format(State.buffStatus or "-",
+                State.buffPresses or 0, State.buffActivations or 0, State.buffOffs or 0,
                 CONFIG.Buff.ActiveAttr and ("atributo " .. CONFIG.Buff.ActiveAttr) or (#Native.buffAttrs() > 0 and "dados do jogo" or "ainda nao aprendida"))
         end)
         button(c, "Esquecer o estado aprendido", function() CONFIG.Buff.ActiveAttr = nil; markDirty() end, "plain")
@@ -6136,7 +6301,7 @@ local function runHub()
         task.spawn(Native.buffLoop)
         Native.weaponLoop()
     end)
-    notify("Ascendia Hub v16 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v17 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

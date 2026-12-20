@@ -1,4 +1,4 @@
-# Ascendia Hub v16 (Ascendia Online, Roblox)
+# Ascendia Hub v17 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,25 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v17 (modo liga e desliga sozinho, boss sem levar hit)
+
+- **Modo forte liga e desliga sozinho.** O padrão agora é **ligar na luta da missão e desligar** depois de 3 s sem lutar, para poupar o medidor. A opção "com missão em andamento" continua existindo.
+  - Primeiro o hub usa o **sistema de habilidades do próprio jogo** (`Controllers.Skills.Cast`) para Karma Awakening, Spine Implant e Demon Mark. Ele respeita a recarga, o custo e o medidor, como faz o script público, e não desliga quando isso custaria vida demais.
+  - Se você não tiver nenhuma dessas, usa a **tecla** (H). Ele só aperta para desligar quando consegue ler que o modo está ligado.
+  - Os nomes `Skills`, `Cast` e `ToggleAttribute` vêm do script público e **não foram medidos**.
+- **Boss sem levar hit.** Na luta contra boss, o hub fica **embaixo do chão, logo abaixo do boss**, com o corpo inteiro abaixo da superfície e ainda dentro do alcance do golpe. É a mesma ideia do script público, que farma "coberto" embaixo do chão.
+  - Se mesmo assim levar dano, ele desce mais 2 st de cada vez, sem sair do alcance.
+  - Contra boss, ele não troca para bater de lado e não desiste depois de 35 s: pode lutar até 10 min.
+  - Isso pode ser ajustado em **Combate > Boss**.
+  - Não é invencibilidade de verdade. O hub só fica fora do golpe do boss. Se o boss tiver um golpe que alcança embaixo do chão, ainda vai pegar.
+
+Simulação: **208 de 208 testes passaram em 10 execuções seguidas**:
+- **modo pela tecla:** ligou na luta, desligou sozinho fora dela e nunca desligou no meio da luta;
+- **modo pelo `Skills.Cast` do jogo:** ligou e desligou sem apertar a tecla;
+- **boss de 300 de vida com golpe em área:** ele pega tudo acima do chão num raio de 14 st. O hub o matou em 13 s, ficou só 0,1 s exposto e não passou de 1 de dano.
+
+**Não testado no jogo.**
 
 ## Novidades da v16 (modo forte da tecla H)
 

@@ -272,6 +272,12 @@ local function worldStep(dt)
         if mr then
             local dx, dz = mr.Position.X - root.Position.X, mr.Position.Z - root.Position.Z
             if math.sqrt(dx * dx + dz * dz) < 6 and math.abs(mr.Position.Y - root.Position.Y) < 4 then hit = true end
+            -- boss (SIM.bossAoE): golpe em area de 14 st que pega tudo acima do chao (y=0) ate 30 st de altura
+            if SIM.bossAoE and WORLD.mobs[m] == "Bramble" and math.sqrt(dx * dx + dz * dz) < 14
+                and root.Position.Y + 2.5 > 0 and root.Position.Y < mr.Position.Y + 30 then
+                SIM.bossHits = (SIM.bossHits or 0) + dt
+                hit = true
+            end
         end
     end
     if hit then

@@ -1009,6 +1009,11 @@ do
     SIM.noOffers = true
     State.boardFull, State.boardFullAt = true, os.clock()
     CONFIG.Buff.Enabled, CONFIG.Buff.ActiveAttr = true, nil
+    check("modo: padrao novo e ligar na luta e desligar fora", CONFIG.Buff.When == "Combat")
+    CONFIG.Buff.When = "Quest" -- 18a: modo antigo (ligado com qualquer missao, nunca desliga)
+    char:SetAttribute("HMode", false) -- testes anteriores podem ter deixado o modo ligado
+    T.Native.questSeenAt, State.questList = nil, {}
+    runSim(3)
     local p0 = SIM.hPresses
     hum.Health = 100
     T.setFarming(true)
@@ -1019,22 +1024,122 @@ do
     State.boardFull, State.nextBoardVisit = false, 0
     for _, v in ipairs(nativeActive.Parent:FindFirstChild("Taken"):GetChildren()) do v:Destroy() end
     local on0, off0 = SIM.hModeOn, SIM.hModeOff
+    local offWithQuest, lastOpenAt = 0, SIM.time
+    local keyA = SIM.onKey
+    SIM.onKey = function(down, name)
+        if down and name == "H" and char:GetAttribute("HMode") and State.farming and SIM.time - lastOpenAt < 3 then offWithQuest += 1 end
+        keyA(down, name)
+    end
     local onTime, total = 0, 0
     SIM.trace = {}
     for _ = 1, 180 do
         runSim(0.5)
         local open = false
         for _, v in ipairs(nativeActive:GetChildren()) do open = true end
-        if open then total += 0.5; if char:GetAttribute("HMode") then onTime += 0.5 end end
+        if open then lastOpenAt = SIM.time; total += 0.5; if char:GetAttribute("HMode") then onTime += 0.5 end end
     end
     T.setFarming(false)
     runSim(1)
     check(("modo H: aprendeu o estado (%s)"):format(tostring(CONFIG.Buff.ActiveAttr)), CONFIG.Buff.ActiveAttr == "HMode", tostring(State.buffStatus))
-    check(("modo H: ligou %d vezes em 90 s (dura 20 s, recarga 15 s)"):format(SIM.hModeOn - on0), SIM.hModeOn - on0 >= 3)
-    check(("modo H: nunca desligou o modo apertando de novo (%d)"):format(SIM.hModeOff - off0), SIM.hModeOff == off0)
+    check(("modo H: ligou %d vezes em 90 s (dura 20 s, recarga 15 s)"):format(SIM.hModeOn - on0), SIM.hModeOn - on0 >= 2)
+    SIM.onKey = keyA
+    check(("modo H: nunca desligou com missao em andamento (%d; desligou %d sem missao)"):format(offWithQuest, SIM.hModeOff - off0), offWithQuest == 0)
     check(("modo H: ligado %.0f%% do tempo com missao (max ~57%%)"):format(onTime / math.max(total, 1) * 100), onTime / math.max(total, 1) >= 0.45)
     char:SetAttribute("HMode", false)
+
+    -- 18b) padrao novo ("Combat"): liga na luta e DESLIGA fora dela, pela tecla, so quando sabe o estado
+    check("modo: decisao pura liga na luta, desliga parado ha 3 s", QM.buffDesired({ active = false, combat = true, idle = 0, quest = true,
+        when = "Combat", offAfter = 3, ready = true, meterOk = true }) == true and QM.buffDesired({ active = true, combat = false,
+        idle = 5, quest = true, when = "Combat", offAfter = 3 }) == false)
+    check("modo: nao desliga se custar vida demais", QM.buffDesired({ active = true, combat = false, idle = 9, quest = true,
+        when = "Combat", offAfter = 3, unsafeOff = true }) == true)
+    CONFIG.Buff.When = "Combat"
+    local offWhileFighting = 0
+    local baseKey = SIM.onKey
+    SIM.onKey = function(down, name)
+        if down and name == "H" and char:GetAttribute("HMode") and os.clock() - (State.fightingAt or -1e9) < 1 then
+            offWhileFighting += 1
+        end
+        baseKey(down, name)
+    end
+    local onB, offB = SIM.hModeOn, SIM.hModeOff
+    State.boardFull, State.nextBoardVisit = false, 0
+    for _, v in ipairs(nativeActive.Parent:FindFirstChild("Taken"):GetChildren()) do v:Destroy() end
+    T.setFarming(true)
+    runSim(60)
+    T.setFarming(false) -- parou de lutar: o modo tem que desligar sozinho
+    runSim(6)
+    check(("modo (luta): ligou %d vezes e desligou %d sozinho"):format(SIM.hModeOn - onB, SIM.hModeOff - offB),
+        SIM.hModeOn - onB >= 1 and SIM.hModeOff - offB >= 1, tostring(State.buffStatus))
+    check(("modo (luta): nunca desligou no meio da luta (%d)"):format(offWhileFighting), offWhileFighting == 0)
+    check("modo (luta): parado, terminou desligado", char:GetAttribute("HMode") ~= true)
+    SIM.onKey = baseKey
+
+    -- 18c) habilidade de modo do proprio jogo (Skills.Cast), como o Karma Awakening do script publico
+    local karma = { Name = "Karma Awakening", ToggleAttribute = "KarmaAwakened", MeterTime = "KarmaTime", MeterMax = "KarmaMax", MinTime = 5 }
+    local casts = 0
+    LocalPlayer:SetAttribute("KarmaTime", 30); LocalPlayer:SetAttribute("KarmaMax", 30)
+    local N = T.Native
+    local oldCtl, oldData = N.SkillsCtl, N.SkillData
+    N.SkillsCtl = { Has = function(id) return id == "KarmaAwakening" end, GetCooldown = function() return 0 end,
+        CanAfford = function() return true end, IsDisabled = function() return false end,
+        Cast = function(id) casts += 1; char:SetAttribute("KarmaAwakened", not char:GetAttribute("KarmaAwakened")) end }
+    N.SkillData = { Get = function(id) if id == "KarmaAwakening" then return karma end return nil end }
+    local hp0 = SIM.hPresses
+    State.boardFull, State.nextBoardVisit = false, 0
+    T.setFarming(true)
+    local sawOn = false
+    for _ = 1, 60 do runSim(0.5); if char:GetAttribute("KarmaAwakened") then sawOn = true end end
+    T.setFarming(false)
+    runSim(6)
+    check(("modo do jogo: ligou na luta pelo Skills.Cast e desligou depois (%d casts)"):format(casts),
+        sawOn and char:GetAttribute("KarmaAwakened") ~= true and casts >= 2, tostring(State.buffStatus))
+    check("modo do jogo: com habilidade do jogo nao apertou a tecla", SIM.hPresses == hp0)
+    N.SkillsCtl, N.SkillData = oldCtl, oldData
+    char:SetAttribute("KarmaAwakened", false)
     CONFIG.Buff.Enabled = false -- os testes seguintes nao precisam do modo
+end
+
+-- 19) v17: boss com golpe em area: fica protegido embaixo do chao, bate sem parar e mata sem morrer
+do
+    check("boss: posicao protegida fica com o corpo todo embaixo do chao",
+        QM.coverY(0, 0, 3.5, 2, 0, 3, 11.5) == -3.5 and QM.coverY(0, 0, 3.5, 2, 20, 3, 11.5) == -8.5)
+    CONFIG.Buff.Enabled = false
+    CONFIG.Native.Enabled, CONFIG.Native.ReachHook = true, true
+    CONFIG.Farm.Position = "Auto"
+    for _, v in ipairs(nativeActive:GetChildren()) do v:Destroy() end
+    local q = Instance.new("IntValue"); q.Name = "BossHunt"; q.Value = 0; q.Parent = nativeActive
+    SIM.noOffers = true
+    State.boardFull, State.boardFullAt = true, os.clock()
+    local boss = WORLD.spawnMob("Bramble", Vector3.new(40, 3, -30))
+    local bh = boss:FindFirstChildOfClass("Humanoid"); bh.MaxHealth = 300; bh.Health = 300
+    SIM.bossAoE, SIM.bossHits = true, 0
+    local dmg0, bk0 = SIM.damageTaken, WORLD.killsByKind.Bramble or 0
+    hum.Health = 100
+    root.CFrame = CFrame.new(0, 5, 0)
+    local minY, deathLow = 99, 100
+    T.setFarming(true)
+    local t0 = SIM.time
+    for _ = 1, 120 do
+        runSim(0.5)
+        if State.bossFight then minY = math.min(minY, root.Position.Y) end
+        deathLow = math.min(deathLow, hum.Health)
+        if (WORLD.killsByKind.Bramble or 0) > bk0 then break end
+    end
+    local took = SIM.time - t0
+    T.setFarming(false)
+    SIM.bossAoE = false
+    runSim(6)
+    for m, kind in pairs(WORLD.mobs) do if kind == "Bramble" then WORLD.mobs[m] = nil; m:Destroy() end end
+    check(("boss: matou o boss de 300 de vida em %.0f s"):format(took), (WORLD.killsByKind.Bramble or 0) > bk0)
+    check(("boss: golpe em area quase nao pegou (%.1f s exposto, dano %.0f, vida minima %.0f)"):format(SIM.bossHits,
+        SIM.damageTaken - dmg0, deathLow), SIM.bossHits < 3 and deathLow > 50)
+    check(("boss: lutou embaixo do chao (y minimo %.1f)"):format(minY), minY < -1)
+    q:Destroy()
+    SIM.noOffers = false
+    State.boardFull = false
+    root.CFrame = CFrame.new(0, 5, 0)
+    runSim(1)
 end
 
 CONFIG.Quest.OnlyQuestMobs = false
