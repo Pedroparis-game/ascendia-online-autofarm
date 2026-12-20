@@ -152,7 +152,7 @@ local PARENTS = {
 local EVENTS = {
     MouseButton1Click = true, MouseButton2Click = true, MouseButton1Down = true, MouseButton1Up = true, Activated = true,
     InputBegan = true, InputChanged = true, InputEnded = true, FocusLost = true, DescendantAdded = true,
-    DescendantRemoving = true, Heartbeat = true, Idled = true, CharacterAdded = true, Completed = true, Changed = true, Died = true,
+    DescendantRemoving = true, Heartbeat = true, Stepped = true, Idled = true, CharacterAdded = true, Completed = true, Changed = true, Died = true,
 }
 local DEFAULTS = { Visible = true, Enabled = true, Health = 100, MaxHealth = 100, WalkSpeed = 16, CanCollide = true,
     MaxActivationDistance = 10, HoldDuration = 0, ActionText = "", ObjectText = "", Text = "",
@@ -313,6 +313,7 @@ local workspace = service("Workspace")
 workspace.CurrentCamera = Instance.new("Camera")
 workspace.CurrentCamera.ViewportSize = Vector2.new(1280, 720)
 service("RunService").Heartbeat = Signal()
+service("RunService").Stepped = Signal()
 local UIS = service("UserInputService")
 local Players = service("Players")
 local HttpService = service("HttpService")

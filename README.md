@@ -1,4 +1,4 @@
-# Ascendia Hub v9 (Ascendia Online, Roblox)
+# Ascendia Hub v10 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -16,6 +16,17 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascen
 ```
 
 Depois de carregar, aperte **INICIAR FARM** na aba Início. Não precisa gravar nada para começar.
+
+## Novidades da v10 (travava em paredes)
+
+- **Atravessar paredes (noclip de verdade).** Até a v9, a colisão do personagem era desligada só depois da física de cada quadro. Como o Roblox religa a colisão, o personagem ainda batia em paredes. Agora ela é desligada **antes da física de cada quadro** (`RunService.Stepped`), durante todo o farm, também no modo Andar. Quando o farm para, as colisões voltam ao normal. Isso pode ser desligado em **Movimento > Atravessar paredes**.
+- **Modo "Teleporte"** em Movimento > Como ir. Ele vai até o mob em saltos de 40 st a cada 0,15 s, ajustável. Com o salto em 0, vai direto, numa vez só. Esse é o modo mais arriscado, porque o servidor pode puxar o personagem de volta. Se isso acontecer 3 vezes em 10 s, o hub diminui o salto sozinho. Perto do mob, ele volta ao voo suave para não tremer.
+- Simulação: **137 de 137 testes passaram em 3 execuções seguidas**:
+  - o "Humanoid" do teste religa a colisão a cada quadro, como no Roblox, e o hub não deixou nenhum quadro com colisão durante o farm;
+  - o teleporte em saltos percorreu 300 st em 1,2 s, contra cerca de 4,3 s voando, e nenhum salto passou de 40 st;
+  - o teleporte direto chegou em 0,07 s;
+  - o farm inteiro no modo Teleporte matou 21 mobs em 45 s.
+- **Não testado no jogo:** se o servidor aceita os saltos sem puxar o personagem de volta, e com que tamanho de salto.
 
 ## Novidades da v9 (só quests S/A/B, ataque, hub compacto)
 
@@ -113,7 +124,7 @@ Por trás disso há uma máquina de estados simples: `GET_QUEST`, `FARM_QUEST`, 
 | Farm | Prioridade (mais perto / menos vida), lista de mobs, lista para ignorar, distância máxima, tempo máximo por alvo, pular mob de outro jogador (e o raio), coleta de drops (raio, nomes, toque direto), floor automático por nível |
 | Quest | **Rank mínimo (S/A/B...), rank primeiro, aceitar rank menor se faltar, lista de ofertas com rank e nível**, quest automática, achar o quadro sozinho, **quests ao mesmo tempo (1 a 3)**, **critério da melhor quest**, bater em outros mobs enquanto o da quest não aparece, distância de busca, espera entre visitas ao quadro (só depois de uma visita que falhou), abates por quest como reserva, liberar o quadro, **abrir baús das quests, espera pelo baú, tentar de novo quest sem baú, rodízio de quests** |
 | Combate | **Veredito do golpe (barra no topo e diagnóstico)**, **Sistema do jogo (status, usar, golpe que acerta de cima, alcance)**, modo de ataque (Auto, Sistema do jogo, Botão, Ação, Tool, Clique), aprender o remote sozinho, **velocidade de ataque (Auto, Rápido, Normal)**, intervalos normal e rápido, medir a velocidade de novo, alcance, tempo sem dano para trocar de método, equipar arma, nome da arma, skills (teclas e intervalo) |
-| Movimento | Voar ou andar, velocidade do voo, **posição (Auto, em cima, embaixo, de lado) e profundidade embaixo**, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
+| Movimento | Voar, **teleporte (salto e intervalo)** ou andar, **atravessar paredes**, velocidade do voo, **posição (Auto, em cima, embaixo, de lado) e profundidade embaixo**, **altura sobre o mob**, distância de lado, **altura automática** (mínima e máxima), **bater de lado se de cima falhar** e a distância, inclinar o corpo (desligado), alturas aprendidas, multiplicador de corrida com teste de reversão, montaria |
 | Extras | Rolls de Race, Lineage e Blessing com alvo e limite de spins, códigos, crafting repetido, ESP de mobs, bosses e drops |
 | Config | Perfis, atalhos, pausas humanas (frequência, duração, micro pausas), segurança (vida mínima, vida para voltar, pausa perto de jogadores, remotes por segundo, **parar depois de X minutos**, **parar se morrer demais**, **espera máxima de vida**, **anti-travamento**), **modo leve** (3D desligado, limite de FPS), tamanho do hub, cor de destaque, notificações, abrir minimizado |
 

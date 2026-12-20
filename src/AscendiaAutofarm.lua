@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v9 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v10 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 9,
+    Version = 10,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -36,7 +36,7 @@ local DEFAULT_CONFIG = {
         AutoLearnAttack = true, -- grava sozinho o remote de ataque na primeira luta (precisa de hookmetamethod)
         WeaponName = nil,
         TargetTimeout = 35,
-        MoveMode = "Fly",  -- "Fly" (voa direto ate o mob) | "Walk" (Pathfinding)
+        MoveMode = "Fly",  -- "Fly" (voa direto, atravessando paredes) | "Teleport" (saltos/instantaneo) | "Walk" (Pathfinding)
         FlySpeed = 70,     -- studs/s (nao e teleporte; ~4x a caminhada padrao)
         FlyDistance = 0,   -- distancia horizontal do mob enquanto bate (0 = bem em cima)
         FlyHeight = 6,     -- altura sobre o mob (acima do alcance do golpe dele)
@@ -113,6 +113,9 @@ local DEFAULT_CONFIG = {
         MaxTweenDistance = 200,
         SpeedMultiplier = 1.0, -- 1 = nao mexe no WalkSpeed
         AutoMount = false,
+        Noclip = true,     -- atravessa paredes enquanto o farm/voo esta ligado (colisao desligada antes da fisica)
+        TpStep = 40,       -- modo Teleporte: st por salto (0 = vai direto, instantaneo)
+        TpDelay = 0.15,    -- modo Teleporte: s entre saltos
     },
     Human = {
         MicroPause = { chance = 0.07, mean = 1.6, sd = 0.7, min = 0.5, max = 4 },
@@ -585,6 +588,7 @@ local function loadProfile(name)
         if type(data.UI) == "table" then data.UI.Scale = nil end
         data.Version = 9
     end
+    if data.Version == 9 then data.Version = 10 end -- v9 -> v10: so campos novos (noclip, teleporte)
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1260,6 +1264,9 @@ local function flyStop()
     flyRestoreCollisions()
 end
 
+-- Voo e teleporte usam o mesmo motor (posicao escrita a cada quadro); so "Walk" anda pelo chao.
+function Fly.air() return CONFIG.Farm.MoveMode ~= "Walk" end
+
 local function flyNewSpeed()
     local s = CONFIG.Farm.FlySpeed * Fly.speedFactor
     Fly.speed = gaussian(s, s * 0.08, s * 0.8, s * 1.15)
@@ -1329,6 +1336,18 @@ local function flyStep(dt)
     local delta = goal - pos
     local dist = delta.Magnitude
     local stepLen = Fly.speed * math.min(dt, 0.1)
+    if CONFIG.Farm.MoveMode == "Teleport" and dist > 8 then
+        -- teleporte: salto de TpStep st a cada TpDelay s (0 = direto); perto do alvo volta ao voo suave
+        if os.clock() >= (Fly.tpNext or 0) then
+            local jump = CONFIG.Move.TpStep
+            stepLen = (jump <= 0) and dist or jump * Fly.speedFactor
+            Fly.tpNext = os.clock() + CONFIG.Move.TpDelay
+            Fly.tpJumps = (Fly.tpJumps or 0) + 1
+            Fly.maxJump = math.max(Fly.maxJump or 0, math.min(stepLen, dist))
+        else
+            stepLen = 0
+        end
+    end
     local newPos = (dist <= stepLen) and goal or (pos + delta.Unit * stepLen)
     local face
     local above = lookAt and (newPos.Y - lookAt.Y) > 2 and not Fly.below
@@ -1403,7 +1422,7 @@ local function goNear(pos, within, alive)
     local _, hum, root = getCharacter()
     if not hum then return false end
     if (root.Position - pos).Magnitude <= within then return true end
-    if CONFIG.Farm.MoveMode == "Fly" then
+    if Fly.air() then
         local flat = Vector3.new(root.Position.X - pos.X, 0, root.Position.Z - pos.Z)
         local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
         -- o raio 'within' vale para o DESTINO (quadro, bau), nao para o ponto de parada ao lado dele: antes o voo
@@ -1432,13 +1451,13 @@ end
 -- Alcance para comecar a bater. Voando, a posicao de ataque fica a 'altura' do mob, entao o alcance cresce junto.
 local function attackRange()
     local f = CONFIG.Farm
-    if f.MoveMode ~= "Fly" or Fly.side then return f.AttackRange end
+    if not Fly.air() or Fly.side then return f.AttackRange end
     local h = Fly.below and f.BelowDepth or (Fly.height or f.FlyHeight)
     return math.max(f.AttackRange, math.sqrt(h * h + f.FlyDistance * f.FlyDistance) + 2)
 end
 
 local function approachMob(hum, root, mobRoot)
-    if CONFIG.Farm.MoveMode == "Fly" then
+    if Fly.air() then
         flySetFollow(mobRoot, root.Position)
         local t0 = os.clock()
         while farmAlive() and Fly.active and mobRoot.Parent do
@@ -2858,7 +2877,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             State.lastHitAt = os.clock()
         end
         -- levamos dano parado em cima do mob: sobe (no maximo a cada 1,5 s)
-        local inFlyAttack = f.MoveMode == "Fly" and (mobRoot.Position - root.Position).Magnitude <= attackRange()
+        local inFlyAttack = Fly.air() and (mobRoot.Position - root.Position).Magnitude <= attackRange()
         if hum.Health < myLast - 0.01 and inFlyAttack and not Fly.side and not Fly.below and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
             lastHurtAdapt = os.clock()
             hurtHere = true
@@ -2870,7 +2889,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             if damaged then -- so conta abate se o mob perdeu vida enquanto lutavamos
                 State.kills += 1
                 State.killsSinceQuest += 1
-                if f.MoveMode == "Fly" then State.heightFor[base] = Fly.height end
+                if Fly.air() then State.heightFor[base] = Fly.height end
             end
             return
         end
@@ -2882,7 +2901,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             lastSwing = nil
             if not approachMob(hum, root, mobRoot) then return end
         else
-            if f.MoveMode == "Fly" then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
+            if Fly.air() then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
             autoLearnAttack()
             State.status = "Atacando " .. base
             -- so mede quando o metodo atual ja tirou vida (metodo quebrado daria dano 0 em tudo)
@@ -2893,14 +2912,14 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
             if hitSinceMethod then
                 methodStart = os.clock() -- funcionou: reinicia a janela
                 hitSinceMethod = false
-            elseif f.MoveMode == "Fly" and f.AdaptiveHeight and not Fly.side and not Fly.below
+            elseif Fly.air() and f.AdaptiveHeight and not Fly.side and not Fly.below
                 and Fly.height > f.FlyHeightMin and not hurtHere and os.clock() - lastLowerAdapt > 3 then
                 -- sem dano: primeiro tenta mais baixo (golpe pode nao alcancar de cima) antes de culpar o metodo
                 lastLowerAdapt = os.clock()
                 methodStart = os.clock()
                 Fly.height = QuestMachine.adaptHeight(Fly.height, "nodamage", f.FlyHeightMin, f.FlyHeightMax)
                 State.status = ("Sem dano; descendo para %.1f st"):format(Fly.height)
-            elseif f.MoveMode == "Fly" and f.Position == "Auto" and not Fly.side and not Fly.below
+            elseif Fly.air() and f.Position == "Auto" and not Fly.side and not Fly.below
                 and os.clock() - methodStart > 3 then
                 -- de cima nao tirou vida: tenta por baixo, como o script publico do jogo
                 Fly.below = true
@@ -2908,7 +2927,7 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 State.belowFor[base] = os.clock()
                 methodStart = os.clock()
                 notify(("De cima nao acertou %s; tentando por baixo."):format(base))
-            elseif f.MoveMode == "Fly" and f.SideFallback and not Fly.side and os.clock() - methodStart > 3 then
+            elseif Fly.air() and f.SideFallback and not Fly.side and os.clock() - methodStart > 3 then
                 Fly.below = false
                 if State.belowFor then State.belowFor[base] = nil end
                 -- nem na altura minima acertou: tenta de lado, no chao (como a v4), antes de culpar o metodo
@@ -3318,7 +3337,7 @@ function Flow.farmStep()
         State.resting = true
         State.status = "Vida baixa: saindo da luta para regenerar"
         local safe = Native.questsUsable() and Flow.nearestBoardPoint(root.Position)
-        if CONFIG.Farm.MoveMode == "Fly" then
+        if Fly.air() then
             if safe and (safe - root.Position).Magnitude < 600 then
                 goNear(safe, 8, farmAlive)
             else
@@ -4003,7 +4022,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(40, 19)
     subtitle.Size = UDim2.new(0, 300, 0, 13)
     table.insert(updaters, function()
-        subtitle.Text = ("v9  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v10  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -4781,7 +4800,11 @@ local function runHub()
     local pMove = newTab("Movimento", "~")
     do
         local c = card(pMove, "Ir ate o mob")
-        dropdownP(c, "Como ir", nil, "Farm.MoveMode", { "Fly", "Walk" }, { "Voar", "Andar" })
+        dropdownP(c, "Como ir", "Voar e Teleporte atravessam paredes", "Farm.MoveMode", { "Fly", "Teleport", "Walk" },
+            { "Voar", "Teleporte", "Andar" })
+        toggleP(c, "Atravessar paredes (noclip)", "Colisao desligada enquanto farma", "Move.Noclip")
+        sliderP(c, "Teleporte: tamanho do salto", "0 = direto (mais arriscado)", "Move.TpStep", 0, 200, 5, " st")
+        sliderP(c, "Teleporte: tempo entre saltos", nil, "Move.TpDelay", 0.05, 1, 0.05, " s")
         sliderP(c, "Velocidade do voo", "Andar normal = 16", "Farm.FlySpeed", 16, 150, 1, " st/s")
         sliderP(c, "Altura sobre o mob", "Fica em cima, fora do golpe dele", "Farm.FlyHeight", 0, 20, 0.5, " st")
         sliderP(c, "Deslocamento em cima", "0 = bem em cima", "Farm.FlyDistance", 0, 15, 0.5, " st")
@@ -5142,6 +5165,25 @@ local function runHub()
         end
     end)
 
+    -- Noclip: a colisao precisa sair ANTES da fisica de cada quadro (Stepped). So no Heartbeat (como ate a v9)
+    -- o Humanoid religava a colisao e o personagem batia em paredes.
+    connect(RunService.Stepped, function()
+        local want = CONFIG.Move.Noclip and (Fly.active or State.farming)
+        local char = LocalPlayer.Character
+        if want and char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    if Fly.savedCollide[p] == nil then Fly.savedCollide[p] = true end
+                    p.CanCollide = false
+                end
+            end
+            State.noclipOn = true
+        elseif State.noclipOn and not Fly.active then
+            State.noclipOn = false
+            flyRestoreCollisions()
+        end
+    end)
+
     connect(RunService.Heartbeat, function(dt)
         local ok, err = pcall(flyStep, dt)
         if not ok then warnOnce("fly", "Erro no voo: " .. tostring(err)); flyStop() end
@@ -5219,7 +5261,7 @@ local function runHub()
         pcall(Native.installRequestWatch)
         notify("Sistemas do jogo: " .. Native.status)
     end)
-    notify("Ascendia Hub v9 carregado. Aperte INICIAR FARM.")
+    notify("Ascendia Hub v10 carregado. Aperte INICIAR FARM.")
     Flow.startFarmThread()
     task.spawn(Flow.watchdogLoop)
 end

@@ -507,6 +507,8 @@ local function runSim(seconds)
     local heartbeat = service("RunService").Heartbeat
     while SIM.time < stop do
         SIM.time += dt
+        service("RunService").Stepped:Fire(SIM.time, dt)
+        if SIM.physicsHook then SIM.physicsHook() end
         if not SIM.freezeWorld then worldStep(dt); if WORLD.chestTick then WORLD.chestTick() end end
         heartbeat:Fire(dt)
         if SIM.pinPos then root.CFrame = CFrame.new(SIM.pinPos) end -- servidor puxando o personagem de volta

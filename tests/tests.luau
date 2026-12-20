@@ -128,7 +128,9 @@ press(t1.button)
 local dMove
 for _, d in ipairs(T.registry.dropdowns) do if d.label == "Como ir" then dMove = d end end
 press(dMove.button)
-check("seletor troca Voar -> Andar", CONFIG.Farm.MoveMode == "Walk")
+check("seletor troca Voar -> Teleporte", CONFIG.Farm.MoveMode == "Teleport")
+press(dMove.button)
+check("seletor troca Teleporte -> Andar", CONFIG.Farm.MoveMode == "Walk")
 press(dMove.button)
 check("seletor volta para Voar", CONFIG.Farm.MoveMode == "Fly")
 local sFly
@@ -632,6 +634,59 @@ do
         runSim(0.1)
         check("tocar no titulo abre o cartao", string.sub(title.Text, 1, 1) == "-" and CONFIG.UI.Collapsed.Floor == false)
     end
+end
+
+-- 12) v10: atravessar paredes (noclip antes da fisica) e modo Teleporte
+do
+    -- noclip: o "Humanoid" do teste religa a colisao a cada quadro (como o Roblox); o hub tem que desligar no Stepped
+    local legs = char:FindFirstChild("HumanoidRootPart")
+    local collidedFrames = 0
+    -- "fisica" entre o Stepped e o Heartbeat: conta quadros com colisao ligada
+    SIM.physicsHook = function() if legs.CanCollide then collidedFrames += 1 end end
+    -- depois de cada quadro o Humanoid religa a colisao (como no Roblox)
+    local probe = service("RunService").Heartbeat:Connect(function() legs.CanCollide = true end)
+    hum.Health = 100
+    CONFIG.Farm.MoveMode, CONFIG.Move.Noclip = "Fly", true
+    T.setFarming(true)
+    runSim(3)
+    local framesNoclip = collidedFrames
+    T.setFarming(false)
+    runSim(0.5)
+    check(("noclip: colisao desligada em todos os quadros do farm (%d com colisao)"):format(framesNoclip), framesNoclip == 0)
+    SIM.physicsHook = nil
+    probe:Disconnect()
+    legs.CanCollide = true
+
+    -- teleporte em saltos: chega muito mais rapido que voando e nenhum salto passa do limite
+    CONFIG.Farm.MoveMode, CONFIG.Move.TpStep, CONFIG.Move.TpDelay = "Teleport", 40, 0.15
+    T.Fly.maxJump, T.Fly.tpJumps = 0, 0
+    local dest = root.Position + Vector3.new(300, 0, 0)
+    local okT, tDone, t0 = nil, nil, SIM.time
+    task.spawn(function() okT = T.goNear(dest, 6, function() return true end); tDone = SIM.time - t0 end)
+    runSim(6)
+    T.Fly.active = false
+    runSim(0.2)
+    check(("teleporte em saltos: 300 st em %.1f s (voando levaria ~4,3 s), maior salto %.0f st"):format(tDone or -1,
+        T.Fly.maxJump or 0), okT and tDone and tDone < 2.5 and (T.Fly.maxJump or 0) <= 40.01)
+    -- teleporte direto
+    CONFIG.Move.TpStep = 0
+    dest = root.Position + Vector3.new(-250, 0, 60)
+    okT, tDone, t0 = nil, nil, SIM.time
+    task.spawn(function() okT = T.goNear(dest, 6, function() return true end); tDone = SIM.time - t0 end)
+    runSim(3)
+    T.Fly.active = false
+    runSim(0.2)
+    check(("teleporte direto: chegou em %.2f s"):format(tDone or -1), okT and tDone and tDone < 0.6)
+    -- farm inteiro no modo teleporte
+    CONFIG.Move.TpStep = 40
+    local k12 = WORLD.kills
+    hum.Health = 100
+    T.setFarming(true)
+    runSim(45)
+    T.setFarming(false)
+    runSim(1)
+    check(("farm com teleporte: %d abates"):format(WORLD.kills - k12), WORLD.kills - k12 >= 4)
+    CONFIG.Farm.MoveMode = "Fly"
 end
 
 -- 8) PC sem botao Attack e sem os modulos do jogo: tem que bater pelo M1 (clique), sem clicar em cima do hub
