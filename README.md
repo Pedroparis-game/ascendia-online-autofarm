@@ -1,4 +1,4 @@
-# Ascendia Hub v2 (Ascendia Online, Roblox)
+# Ascendia Hub v3 (Ascendia Online, Roblox)
 
 Hub em **um único arquivo Luau** para o jogo Roblox
 [Ascendia Online](https://www.roblox.com/games/99739404483021/Ascendia-Online) (Place ID `99739404483021`, Joycade Studios).
@@ -15,6 +15,17 @@ Tem janela com abas, modo de aprendizado com spy de remotes e config salva.
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascendia-online-autofarm/main/src/AscendiaAutofarm.lua"))()
 ```
+
+## Novidades da v3 (depois do teste no jogo)
+
+O vídeo de teste mostrou a v1 rodando: o personagem andava até os Slimes, mas a barra de XP não saiu de 273/546. Ou seja, o ataque por `Tool:Activate()` não tirava vida, e os abates contados eram de outro jogador. A dica "Follow the gold arrows to the quest board for your next quest" ficava na tela sem a quest ser aceita.
+
+- **Voo até o mob:** o modo padrão agora é `Fly`. O personagem voa em linha reta, sem colisão, a 70 studs/s (ajustável, com variação), e fica grudado a 4 studs do mob, virado para ele. Não é teleporte: o deslocamento por frame é limitado pela velocidade.
+- **Ataque que se corrige sozinho:** o modo `Auto` tenta, nesta ordem, o remote aprendido, o **botão Attack da tela do jogo**, a ação do ContextActionService com "attack" no nome, a Tool e o clique. Se um método passar 6 s batendo sem o mob perder vida, ele é marcado como "sem dano" e o próximo é usado.
+- **Aprende o ataque sozinho:** na primeira luta, o hub liga o spy por 1,5 s, aperta o botão Attack do jogo e grava o remote que ele disparar. Você não precisa gravar nada à mão. Se esse remote não tirar vida, ele é apagado.
+- **Quest automática pelo quadro:** sem gravar nada, o hub procura um ProximityPrompt com "quest" no texto (ou segue as setas douradas, que são Beams), vai até lá, aciona o prompt e aperta os botões novos que aparecerem com textos como Accept, Claim, Complete ou Turn In. Ele lê a quest ativa na tela (texto com "3/5" e nome de mob), passa a priorizar esse mob e volta ao quadro quando o progresso completa.
+- **Abates só contam se você tirou vida do mob.**
+- Os nomes dos mobs no Workspace têm um sufixo GUID (ex.: `Slime-14a34e39-...`), visto no vídeo. O hub mostra e compara só o nome-base.
 
 ## Como funciona: primeiro aprender, depois automatizar
 
@@ -52,9 +63,9 @@ Nenhum nome de remote ou de pasta do jogo foi confirmado sem o jogo aberto. Por 
 
 | Aba | Função | Depende de |
 |---|---|---|
-| Farm | Auto-farm do mob vivo mais próximo | Funciona sem aprender nada (modo Tool ou Click). Fica melhor com `Attack` gravado e a pasta de inimigos |
+| Farm | Auto-farm do mob vivo mais próximo, voando ou andando | Funciona sem gravar nada: botão Attack do jogo, auto-aprendizado do remote e troca automática de método |
 | Farm | Auto-skill | Teclas que você informa e/ou `Skill1..4` gravados. Cooldown médio ajustável |
-| Quest | Auto-quest | `QuestAccept`/`QuestTurnIn` gravados, ou NPC gravado com ProximityPrompt. Entrega por número de abates ou por tempo |
+| Quest | Auto-quest | Automático pelo quadro (prompt com "quest" ou setas douradas + botões Accept/Claim). Alternativas: `QuestAccept`/`QuestTurnIn` gravados ou NPC gravado |
 | Quest | Troca de floor | `FloorUp` gravado ou portal gravado. Automático opcional por nível mínimo |
 | Destino | Auto-roll de Race, Lineage, Blessing | `Roll...` gravado e uma lista de alvos. Para quando o alvo aparece, quando a GUI mostra 0 spins ou no limite de spins |
 | Destino | Resgate de códigos | `RedeemCode` gravado. Lembra os códigos já enviados |
@@ -68,7 +79,7 @@ Teclas: **F6** liga/desliga o farm, **End** descarrega o hub, **RightControl** e
 
 ## Medidas de baixo risco
 
-- Movimento por Pathfinding + `MoveTo` (caminhada normal). Tween só se travar, na velocidade de caminhada × 1,1 e até 200 studs. Nada de teleporte.
+- Voo com velocidade limitada (padrão 70 studs/s, com variação de ±10%) e pequenas mudanças de ângulo em volta do mob. Nada de teleporte. **Voar é mais visível que andar:** se quiser o mínimo de risco, troque para `Walk` na aba Farm (Pathfinding + `MoveTo`, tween só se travar).
 - Golpes com intervalo de distribuição normal (padrão: média 0,26 s, entre 0,16 e 0,45 s).
 - Às vezes escolhe o segundo mob mais perto. Para em ângulos variados.
 - Micro pausas entre alvos e pausa longa de 25 a 90 s a cada 9 a 17 min.
@@ -98,6 +109,8 @@ Teclas: **F6** liga/desliga o farm, **End** descarrega o hub, **RightControl** e
 - Se o servidor valida distância, cooldown ou dano, e se reverte WalkSpeed. Use o botão de teste de velocidade para medir.
 
 **Limitações conhecidas:**
+- O quadro de quests é achado por texto ("quest" no prompt) e pelos Beams das setas douradas. Os botões são apertados por texto (Accept, Claim, Complete, Turn In, Next...), e só os que apareceram depois de abrir o quadro. Se o jogo usar outros textos ou ícones sem texto, grave `QuestAccept` no spy.
+- O voo desliga a colisão do personagem e anula a gravidade com um `BodyVelocity`. Se o servidor validar a posição, pode puxar o personagem de volta.
 - A troca de argumentos no aprendizado olha só os argumentos de primeiro nível. Se o jogo mandar o mob dentro de uma tabela, o binding repete o mob gravado (que já morreu) e a chamada é cancelada. Nesse caso, use o modo Tool ou Click.
 - O auto-roll compara textos que mudaram na GUI depois do spin. Se a tela mostrar o nome do alvo por outro motivo (ex.: tabela de chances que se atualiza), pode parar antes. O limite padrão é 10 spins por rodada, porque spins custam recurso.
 - Diálogos de NPC com várias opções não são automatizados.
@@ -107,4 +120,5 @@ Teclas: **F6** liga/desliga o farm, **End** descarrega o hub, **RightControl** e
 
 - Sintaxe verificada com `luau-compile` e `luau-analyze` oficiais do Luau: sem erros nem avisos (além das globais do executor).
 - Testes isolados das funções puras passaram: codec de argumentos (ida e volta, recusa de tipos não suportados, marcadores sem contexto), mescla de config, listas e busca de nomes, e distribuição dos delays (100 mil amostras dentro dos limites).
-- **Não testado dentro do jogo.**
+- A v1 foi rodada por você no jogo (vídeo): andou até os mobs, mas não tirou vida e não pegou quest. Isso motivou a v3.
+- **A v3 não foi testada dentro do jogo.**

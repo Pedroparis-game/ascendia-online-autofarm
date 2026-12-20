@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v2 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v3 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 2,
+    Version = 3,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -32,9 +32,15 @@ local DEFAULT_CONFIG = {
         MaxTargetDistance = 300,
         AttackRange = 9,
         StandOffset = 5,
-        AttackMode = "Tool", -- usado so quando NAO ha binding "Attack": "Tool" | "Click"
+        AttackMode = "Auto", -- "Auto" (remote aprendido -> botao Attack -> acao CAS -> Tool -> clique) | "Button" | "Action" | "Tool" | "Click"
+        AutoLearnAttack = true, -- grava sozinho o remote de ataque na primeira luta (precisa de hookmetamethod)
         WeaponName = nil,
         TargetTimeout = 35,
+        MoveMode = "Fly",  -- "Fly" (voa direto ate o mob) | "Walk" (Pathfinding)
+        FlySpeed = 70,     -- studs/s (nao e teleporte; ~4x a caminhada padrao)
+        FlyDistance = 4,   -- distancia do mob enquanto bate
+        FlyHeight = 0,     -- altura relativa ao mob
+        NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
     },
     Skills = {
@@ -50,7 +56,8 @@ local DEFAULT_CONFIG = {
         UseTouch = false, -- firetouchinterest (mais arriscado); padrao: caminhar ate o drop
     },
     Quest = {
-        Enabled = false,
+        Enabled = true,
+        AutoBoard = true, -- acha o quadro de quests sozinho (prompt com "quest" / setas douradas) e clica nos botoes
         NpcPath = nil, NpcPos = nil, -- aprendido em "Gravar NPC de quest"
         KillsPerCycle = 0,            -- 0 = usa so o tempo abaixo
         TurnInEvery = { mean = 180, sd = 40, min = 90, max = 300 },
@@ -132,6 +139,7 @@ local FEATURE_MIN_INTERVAL = {
 -- Servicos
 ------------------------------------------------------------------------------------------------
 local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local PathfindingService = game:GetService("PathfindingService")
@@ -165,7 +173,17 @@ local State = {
     activeTween = nil,
     mountedChar = nil,
     log = {}, -- mensagens curtas para a UI
+    attackFailed = {},     -- [metodo] = true quando nao tirou vida
+    attackUsed = "?",      -- ultimo metodo de ataque usado (para a UI)
+    autoLearnTried = false,
+    autoLearned = false,   -- binding Attack veio do auto-aprendizado
+    questMob = nil,        -- mob alvo lido do texto da quest
+    questText = nil,
+    nextQuestCheck = 0,
+    nextBoardVisit = 0,
 }
+
+local gui -- ScreenGui do hub (criado na secao Interface)
 
 local function connect(signal, fn)
     local c = signal:Connect(fn)
@@ -241,6 +259,26 @@ local function nameMatches(name, list)
         if string.find(lower, string.lower(pat), 1, true) then return true end
     end
     return false
+end
+
+-- "Slime-14a34e39-56e8-4bb8-ab36-71cc0..." -> "Slime" (sufixo GUID visto no jogo); tambem tira numeros finais.
+local function baseName(name)
+    local b = string.gsub(name, "%-%x+%-%x+%-%x+%-%x+%-%x+$", "")
+    b = string.gsub(b, "[%s_%-]*%d+$", "")
+    return b ~= "" and b or name
+end
+
+-- Progresso "a/b" em texto de quest. Ignora barras de XP/HP/mana. Retorna atual, maximo.
+local function parseProgress(text)
+    local lower = string.lower(text)
+    if string.find(lower, "xp", 1, true) or string.find(lower, "hp", 1, true) or string.find(lower, "mana", 1, true)
+        or string.find(lower, "%", 1, true) then
+        return nil
+    end
+    local a, b = string.match(text, "(%d+)%s*/%s*(%d+)")
+    a, b = tonumber(a), tonumber(b)
+    if not a or not b or b <= 0 or b > 10000 or a > b * 10 then return nil end
+    return a, b
 end
 
 local function findAnyIn(text, list)
@@ -548,8 +586,10 @@ local function asMob(hum, applyTargetFilter)
     local folder = enemyFolder()
     if folder and not model:IsDescendantOf(folder) then return nil end
     if nameMatches(model.Name, CONFIG.Farm.IgnoreNames) then return nil end
-    if applyTargetFilter and #CONFIG.Farm.TargetNames > 0 and not nameMatches(model.Name, CONFIG.Farm.TargetNames) then
-        return nil
+    if applyTargetFilter then
+        local list = CONFIG.Farm.TargetNames
+        if type(applyTargetFilter) == "table" then list = applyTargetFilter end
+        if #list > 0 and not nameMatches(model.Name, list) then return nil end
     end
     return model, hum, root
 end
@@ -562,10 +602,10 @@ local function nearMob(pos)
     return false
 end
 
-local function findTarget(myPos)
+local function findTargetWith(myPos, filter)
     local best, bestD, second, secondD = nil, math.huge, nil, math.huge
     for hum in pairs(humanoidSet) do
-        local model, h, root = asMob(hum, true)
+        local model, h, root = asMob(hum, filter)
         if model then
             local d = (root.Position - myPos).Magnitude
             if d <= CONFIG.Farm.MaxTargetDistance then
@@ -581,6 +621,15 @@ local function findTarget(myPos)
     if second and secondD - bestD < 25 and rng:NextNumber() < 0.2 then best = second end
     if best then return best[1], best[2], best[3] end
     return nil
+end
+
+-- Com quest ativa e sem filtro manual, prioriza o mob pedido na quest (lido da GUI).
+local function findTarget(myPos)
+    if CONFIG.Quest.Enabled and #CONFIG.Farm.TargetNames == 0 and State.questMob then
+        local model, h, root = findTargetWith(myPos, { State.questMob })
+        if model then return model, h, root end
+    end
+    return findTargetWith(myPos, true)
 end
 
 local function otherPlayerNear(myPos)
@@ -883,11 +932,138 @@ local function tweenTo(hum, root, goal, alive)
     return done
 end
 
+------------------------------------------------------------------------------------------------
+-- Voo: move a HumanoidRootPart em linha reta (sem colisao) a FlySpeed studs/s e gruda no alvo.
+-- Nao e teleporte: o deslocamento por frame e limitado pela velocidade.
+------------------------------------------------------------------------------------------------
+local Fly = {
+    active = false,
+    goal = nil,       -- Vector3 fixo
+    follow = nil,     -- BasePart do mob a seguir
+    offsetDir = Vector3.new(0, 0, 1),
+    nextJitter = 0,
+    speed = 70,
+    arrived = false,
+    hover = nil,      -- BodyVelocity que anula a gravidade
+    savedCollide = {},
+}
+
+local function flyEnsureHover(root)
+    if Fly.hover and Fly.hover.Parent == root then return end
+    if Fly.hover then Fly.hover:Destroy() end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = tostring(rng:NextInteger(1000, 9999))
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.P = 1e4
+    bv.Parent = root
+    Fly.hover = bv
+end
+
+local function flyRestoreCollisions()
+    for part, was in pairs(Fly.savedCollide) do
+        if part.Parent then part.CanCollide = was end
+    end
+    table.clear(Fly.savedCollide)
+end
+
+local function flyStop()
+    Fly.active, Fly.goal, Fly.follow, Fly.arrived = false, nil, nil, false
+    if Fly.hover then Fly.hover:Destroy(); Fly.hover = nil end
+    flyRestoreCollisions()
+end
+
+local function flyNewSpeed()
+    local s = CONFIG.Farm.FlySpeed
+    Fly.speed = gaussian(s, s * 0.08, s * 0.8, s * 1.15)
+end
+
+local function flySetFollow(mobRoot, myPos)
+    if Fly.follow ~= mobRoot then
+        local flat = Vector3.new(myPos.X - mobRoot.Position.X, 0, myPos.Z - mobRoot.Position.Z)
+        local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+        Fly.offsetDir = CFrame.Angles(0, math.rad(rng:NextNumber(-30, 30)), 0):VectorToWorldSpace(dir)
+        Fly.nextJitter = os.clock() + rng:NextNumber(2, 4)
+        flyNewSpeed()
+    end
+    Fly.follow, Fly.goal, Fly.active = mobRoot, nil, true
+end
+
+local function flySetGoal(pos)
+    if Fly.goal ~= pos then flyNewSpeed() end
+    Fly.goal, Fly.follow, Fly.active, Fly.arrived = pos, nil, true, false
+end
+
+local function flyStep(dt)
+    if not Fly.active then return end
+    local char, hum, root = getCharacter()
+    if not char then return end
+    local goal, lookAt
+    if Fly.follow then
+        local r = Fly.follow
+        if not r.Parent then Fly.active = false; return end
+        if os.clock() > Fly.nextJitter then -- pequena variacao de angulo enquanto bate
+            Fly.offsetDir = CFrame.Angles(0, math.rad(rng:NextNumber(-12, 12)), 0):VectorToWorldSpace(Fly.offsetDir)
+            Fly.nextJitter = os.clock() + rng:NextNumber(2, 4)
+        end
+        goal = r.Position + Fly.offsetDir * CONFIG.Farm.FlyDistance + Vector3.new(0, CONFIG.Farm.FlyHeight, 0)
+        lookAt = r.Position
+    else
+        goal = Fly.goal
+    end
+    if not goal then return end
+    flyEnsureHover(root)
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") and p.CanCollide then
+            if Fly.savedCollide[p] == nil then Fly.savedCollide[p] = true end
+            p.CanCollide = false
+        end
+    end
+    local pos = root.Position
+    local delta = goal - pos
+    local dist = delta.Magnitude
+    local stepLen = Fly.speed * math.min(dt, 0.1)
+    local newPos = (dist <= stepLen) and goal or (pos + delta.Unit * stepLen)
+    local face
+    if lookAt then
+        face = Vector3.new(lookAt.X, newPos.Y, lookAt.Z)
+    else
+        face = newPos + Vector3.new(delta.X, 0, delta.Z)
+    end
+    if (face - newPos).Magnitude < 0.05 then face = newPos + root.CFrame.LookVector end
+    root.CFrame = CFrame.lookAt(newPos, face)
+    root.AssemblyLinearVelocity = Vector3.zero
+    Fly.arrived = dist <= stepLen + 0.5
+    if hum:GetState() == Enum.HumanoidStateType.Freefall then
+        hum:ChangeState(Enum.HumanoidStateType.Running) -- evita animacao de queda
+    end
+end
+
+local function flyTo(pos, within, alive)
+    flySetGoal(pos)
+    local t0 = os.clock()
+    while alive() and Fly.active do
+        local _, _, root = getCharacter()
+        if not root then return false end
+        if (root.Position - pos).Magnitude <= within or Fly.arrived then return true end
+        if os.clock() - t0 > 30 then return false end
+        task.wait(0.05)
+    end
+    return false
+end
+
 -- Vai ate 'pos' e para a 'within' studs. Retorna true se chegou.
 local function goNear(pos, within, alive)
     local _, hum, root = getCharacter()
     if not hum then return false end
     if (root.Position - pos).Magnitude <= within then return true end
+    if CONFIG.Farm.MoveMode == "Fly" then
+        local flat = Vector3.new(root.Position.X - pos.X, 0, root.Position.Z - pos.Z)
+        local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
+        local ok = flyTo(pos + dir * math.max(within - 1.5, 0.5) + Vector3.new(0, 1.5, 0), within, alive)
+        if not State.farming then flyStop() end -- uso manual: solta o personagem ao chegar
+        return ok
+    end
     local flat = Vector3.new(root.Position.X - pos.X, 0, root.Position.Z - pos.Z)
     local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
     local goal = pos + dir * math.max(within - 1.5, 0.5)
@@ -904,6 +1080,16 @@ local function standPoint(myPos, targetPos)
 end
 
 local function approachMob(hum, root, mobRoot)
+    if CONFIG.Farm.MoveMode == "Fly" then
+        flySetFollow(mobRoot, root.Position)
+        local t0 = os.clock()
+        while farmAlive() and Fly.active and mobRoot.Parent do
+            if (mobRoot.Position - root.Position).Magnitude <= CONFIG.Farm.AttackRange then return true end
+            if os.clock() - t0 > 20 then return false end
+            task.wait(0.05)
+        end
+        return false
+    end
     local goal = standPoint(root.Position, mobRoot.Position)
     local function inRange() return (mobRoot.Position - root.Position).Magnitude <= CONFIG.Farm.AttackRange end
     if walkTo(hum, root, goal, farmAlive, inRange) then return true end
@@ -966,6 +1152,107 @@ local function nearestPrompt(pos, radius, under)
 end
 
 ------------------------------------------------------------------------------------------------
+-- Botoes da GUI do proprio jogo (Attack, quest board...). Visto no video: botoes "Attack",
+-- "Run", "Dodge", "Lock", "Sheathe" na tela. Nomes das instancias NAO confirmados: busca por texto.
+------------------------------------------------------------------------------------------------
+local function isOnScreen(gobj)
+    local cur = gobj
+    while cur and not cur:IsA("LayerCollector") do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    return cur ~= nil and cur.Enabled ~= false
+end
+
+local function buttonText(btn)
+    local parts = {}
+    if btn:IsA("TextButton") then table.insert(parts, btn.Text) end
+    for _, d in ipairs(btn:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then table.insert(parts, d.Text) end
+    end
+    return table.concat(parts, " ")
+end
+
+local function visibleButtons()
+    local list = {}
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return list end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and isOnScreen(d) and not d:IsDescendantOf(gui) then table.insert(list, d) end
+    end
+    return list
+end
+
+-- Botao visivel cujo texto e exatamente uma das palavras (exact=true) ou contem uma delas.
+local function findGameButton(words, exact, among)
+    for _, b in ipairs(among or visibleButtons()) do
+        if b.Parent and isOnScreen(b) then
+            local text = string.lower((string.gsub(buttonText(b), "^%s*(.-)%s*$", "%1")))
+            for _, w in ipairs(words) do
+                if (exact and text == w) or (not exact and string.find(text, w, 1, true)) then return b end
+            end
+        end
+    end
+    return nil
+end
+
+-- Aciona o botao chamando os handlers do jogo (getconnections) ou com clique simulado na posicao dele.
+-- Botoes moveis do ContextActionService nao usam Activated: nesses cai no clique simulado.
+local function activateButton(btn)
+    if type(getconnections) == "function" then
+        local fired = false
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            local ok, conns = pcall(getconnections, btn[sigName])
+            if ok and type(conns) == "table" then
+                for _, c in ipairs(conns) do
+                    local okF = pcall(function()
+                        if c.Function then task.spawn(c.Function) else c:Fire() end
+                    end)
+                    fired = fired or okF
+                end
+            end
+        end
+        if fired then return "getconnections" end
+    end
+    local inset = game:GetService("GuiService"):GetGuiInset()
+    local center = btn.AbsolutePosition + btn.AbsoluteSize / 2 + inset
+    local x = center.X + rng:NextInteger(-4, 4)
+    local y = center.Y + rng:NextInteger(-4, 4)
+    VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+    task.wait(rng:NextNumber(0.04, 0.08))
+    VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    return "clique"
+end
+
+-- Acao do ContextActionService com "attack" no nome/titulo (botoes moveis costumam ser assim).
+local ContextActionService = game:GetService("ContextActionService")
+local function findAttackAction()
+    local ok, info = pcall(function() return ContextActionService:GetAllBoundActionInfo() end)
+    if not ok or type(info) ~= "table" then return nil end
+    for name, data in pairs(info) do
+        local title = type(data) == "table" and tostring(data.title or "") or ""
+        if findAnyIn(tostring(name) .. " " .. title, { "attack", "atacar" }) then return name end
+    end
+    return nil
+end
+
+local function pressAction(name)
+    local ok = pcall(function()
+        ContextActionService:CallFunction(name, Enum.UserInputState.Begin, nil)
+        task.wait(rng:NextNumber(0.04, 0.08))
+        ContextActionService:CallFunction(name, Enum.UserInputState.End, nil)
+    end)
+    return ok
+end
+
+local attackButtonCache = nil
+local function getAttackButton()
+    if attackButtonCache and attackButtonCache.Parent and isOnScreen(attackButtonCache) then return attackButtonCache end
+    attackButtonCache = findGameButton({ "attack", "atacar" }, true)
+    return attackButtonCache
+end
+
+------------------------------------------------------------------------------------------------
 -- Ataque e skills
 ------------------------------------------------------------------------------------------------
 local warned = {}
@@ -992,17 +1279,68 @@ local function getWeapon(char)
     return nil
 end
 
+-- Ordem do modo Auto. Metodos que nao tiraram vida (State.attackFailed) sao pulados.
+local ATTACK_ORDER = { "Remote", "Button", "Action", "Tool", "Click" }
+
+local function attackMethodAvailable(method, char)
+    if method == "Remote" then return Remotes.has("Attack") end
+    if method == "Button" then return getAttackButton() ~= nil end
+    if method == "Action" then return findAttackAction() ~= nil end
+    if method == "Tool" then return getWeapon(char) ~= nil end
+    return method == "Click"
+end
+
+local function chooseAttackMethod(char)
+    local mode = CONFIG.Farm.AttackMode
+    if Remotes.has("Attack") and not State.attackFailed.Remote then return "Remote" end
+    if mode ~= "Auto" then return mode end
+    for _, m in ipairs(ATTACK_ORDER) do
+        if not State.attackFailed[m] and attackMethodAvailable(m, char) then return m end
+    end
+    table.clear(State.attackFailed) -- todos falharam: recomeca a rodada
+    return "Click"
+end
+
 local function attackOnce(char, model)
-    if Remotes.has("Attack") then
+    local method = chooseAttackMethod(char)
+    State.attackUsed = method
+    if method == "Remote" then
         local ok, why = Remotes.fire("Attack", { target = model })
         if not ok and why ~= "cooldown" and why ~= "limite" then warnOnce("atk" .. tostring(why), "Attack: " .. tostring(why)) end
-        return
-    end
-    if CONFIG.Farm.AttackMode == "Click" then
-        clickCenter()
-    else
+    elseif method == "Button" then
+        local btn = getAttackButton()
+        if btn then State.attackUsed = "Button/" .. activateButton(btn) end
+    elseif method == "Action" then
+        local name = findAttackAction()
+        if name and not pressAction(name) then State.attackFailed.Action = true end
+    elseif method == "Tool" then
         local tool = getWeapon(char)
-        if tool then tool:Activate() else warnOnce("notool", "Nenhuma Tool. Grave o Attack na aba Aprender ou use modo Click.") end
+        if tool then tool:Activate() end
+    else
+        clickCenter()
+    end
+    return method
+end
+
+-- Primeira luta: liga o spy por 1,5 s, aperta o botao Attack do jogo e grava o remote que ele disparar.
+local function autoLearnAttack()
+    if State.autoLearnTried or Remotes.has("Attack") or not CONFIG.Farm.AutoLearnAttack then return end
+    State.autoLearnTried = true
+    if type(hookmetamethod) ~= "function" or not installSpy() then return end
+    local btn = getAttackButton()
+    if not btn then return end
+    local was = Learn.enabled
+    Learn.enabled = true
+    Learn.armed = { feature = "Attack", untilT = os.clock() + 1.5 }
+    activateButton(btn)
+    task.wait(1.6)
+    Learn.armed = nil
+    Learn.enabled = was
+    if Remotes.has("Attack") then
+        State.autoLearned = true
+        notify("Remote de ataque aprendido automaticamente.")
+    else
+        notify("O botao Attack nao disparou remote (ataque pode ser so no cliente). Usando o botao.")
     end
 end
 
@@ -1141,22 +1479,201 @@ local function questTurnIn(alive)
     return ok
 end
 
+------------------------------------------------------------------------------------------------
+-- Quest automatica pelo quadro (sem gravacao). Visto no video: dica "Follow the gold arrows to the
+-- quest board for your next quest". O resto (prompt, botoes) e detectado por texto em runtime.
+------------------------------------------------------------------------------------------------
+local QUEST_HINT_WORDS = { "quest board", "next quest", "quadro de miss" }
+local ACCEPT_WORDS = { "accept", "aceitar", "start", "take", "begin" }
+local TURNIN_WORDS = { "claim", "complete", "turn in", "finish", "reward", "entregar", "resgatar", "concluir" }
+local PASS_WORDS = { "next", "continue", "ok", "proximo", "continuar" }
+
+local function questHintVisible()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" and isOnScreen(d) and findAnyIn(d.Text, QUEST_HINT_WORDS) then return true end
+    end
+    return false
+end
+
+-- Nomes-base dos mobs vivos agora (ex.: "Slime"), para reconhecer o alvo no texto da quest.
+local function liveMobNames()
+    local set, list = {}, {}
+    for hum in pairs(humanoidSet) do
+        local model = asMob(hum, false)
+        if model then
+            local b = baseName(model.Name)
+            if not set[b] then set[b] = true; table.insert(list, b) end
+        end
+    end
+    return list
+end
+
+-- Le a quest ativa na GUI: texto com "a/b" e o nome de um mob conhecido (ou verbo de matar).
+local function readQuestProgress()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local mobs = liveMobNames()
+    for _, n in ipairs(BOSS_NAMES) do table.insert(mobs, n) end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" and isOnScreen(d) then
+            local a, b = parseProgress(d.Text)
+            if a then
+                -- o nome do mob pode estar no mesmo texto ou num irmao (titulo da quest)
+                local context = d.Text
+                if d.Parent then
+                    for _, sib in ipairs(d.Parent:GetChildren()) do
+                        if sib ~= d and sib:IsA("TextLabel") then context = context .. " " .. sib.Text end
+                    end
+                end
+                local mob = findAnyIn(context, mobs)
+                local plural = mob == nil and findAnyIn(context, { "defeat", "kill", "slay", "derrot", "mate" })
+                if mob or plural then
+                    return { cur = a, max = b, mob = mob, text = context }
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function findQuestPrompt(myPos)
+    local best, bestD = nil, math.huge
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local model = d:FindFirstAncestorOfClass("Model")
+            local text = d.ActionText .. " " .. d.ObjectText .. " " .. (d.Parent and d.Parent.Name or "")
+                .. " " .. (model and model.Name or "")
+            if findAnyIn(text, { "quest", "miss" }) then
+                local p = promptPosition(d)
+                if p and (p - myPos).Magnitude < bestD then best, bestD = d, (p - myPos).Magnitude end
+            end
+        end
+    end
+    return best
+end
+
+-- Setas douradas: Beam com uma ponta perto do jogador; a outra ponta aponta para o quadro.
+local function questArrowTarget(myPos)
+    local bestPos, bestD = nil, 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Beam") and d.Enabled and d.Attachment0 and d.Attachment1 then
+            local p0, p1 = d.Attachment0.WorldPosition, d.Attachment1.WorldPosition
+            local near, far = p0, p1
+            if (p1 - myPos).Magnitude < (p0 - myPos).Magnitude then near, far = p1, p0 end
+            local dFar = (far - myPos).Magnitude
+            if (near - myPos).Magnitude < 15 and dFar > bestD then bestPos, bestD = far, dFar end
+        end
+    end
+    return bestPos
+end
+
+-- Aperta um botao NOVO (que nao estava visivel antes do prompt) com uma das palavras.
+local function pressNewButton(words, before)
+    local fresh = {}
+    for _, b in ipairs(visibleButtons()) do
+        if not before[b] then table.insert(fresh, b) end
+    end
+    local btn = findGameButton(words, false, fresh)
+    if btn then
+        task.wait(rng:NextNumber(0.35, 0.8))
+        activateButton(btn)
+        return buttonText(btn)
+    end
+    return nil
+end
+
+local function visitQuestBoard(mode, alive)
+    State.nextBoardVisit = os.clock() + 20
+    local _, _, root = getCharacter()
+    if not root then return false end
+    State.status = (mode == "turnin") and "Indo entregar a quest" or "Indo pegar quest"
+    local prompt = findQuestPrompt(root.Position)
+    local pos = prompt and promptPosition(prompt) or questArrowTarget(root.Position)
+        or (CONFIG.Quest.NpcPos and Vector3.new(CONFIG.Quest.NpcPos.x, CONFIG.Quest.NpcPos.y, CONFIG.Quest.NpcPos.z))
+    if not pos then
+        warnOnce("noboard", "Quadro de quests nao encontrado (sem prompt com 'quest' nem setas). Use 'Gravar NPC de quest'.")
+        return false
+    end
+    local within = prompt and math.max(prompt.MaxActivationDistance - 2, 3) or 6
+    if not goNear(pos, within, alive) then return false end
+    prompt = prompt or nearestPrompt(pos, 15)
+    if not prompt then
+        warnOnce("noboardprompt", "Cheguei no quadro mas nao ha ProximityPrompt. Grave QuestAccept no spy.")
+        return false
+    end
+    local before = {}
+    for _, b in ipairs(visibleButtons()) do before[b] = true end
+    task.wait(rng:NextNumber(0.3, 0.7))
+    triggerPrompt(prompt)
+    task.wait(rng:NextNumber(0.9, 1.5))
+    local pressed = {}
+    for _ = 1, 4 do
+        if not alive() then break end
+        local t = pressNewButton(TURNIN_WORDS, before) or pressNewButton(ACCEPT_WORDS, before)
+            or pressNewButton(PASS_WORDS, before)
+        if not t then break end
+        table.insert(pressed, t)
+        task.wait(rng:NextNumber(0.7, 1.2))
+    end
+    if #pressed == 0 then
+        notify("Quadro aberto, mas nenhum botao de aceitar/entregar reconhecido. Grave QuestAccept no spy.")
+        return false
+    end
+    notify("Quest: apertei " .. table.concat(pressed, " | "))
+    State.questAccepted = true
+    State.killsSinceQuest = 0
+    return true
+end
+
 local function questTick(alive)
     if not CONFIG.Quest.Enabled then return end
-    if not Remotes.has("QuestAccept") and not CONFIG.Quest.NpcPos then
-        warnOnce("noquest", "Auto-quest sem dados: grave QuestAccept ou o NPC de quest.")
+    if os.clock() < State.nextQuestCheck then return end
+    State.nextQuestCheck = os.clock() + 3
+
+    -- Caminho 1: remotes gravados (mais confiavel quando existe)
+    if Remotes.has("QuestAccept") then
+        if not State.questAccepted then questAccept(alive); return end
+        local k = CONFIG.Quest.KillsPerCycle
+        if (k > 0 and State.killsSinceQuest >= k) or os.clock() >= State.nextTurnInAt then
+            questTurnIn(alive)
+            waitWhile(rng:NextNumber(0.8, 2), alive)
+            questAccept(alive)
+        end
         return
     end
-    if not State.questAccepted then
-        questAccept(alive)
+
+    -- Caminho 2: quadro de quests automatico, guiado pela GUI
+    if CONFIG.Quest.AutoBoard then
+        local prog = readQuestProgress()
+        if prog then
+            State.questText = ("%s (%d/%d)"):format(prog.mob or "?", prog.cur, prog.max)
+            if prog.mob then State.questMob = prog.mob end
+            if prog.cur >= prog.max and os.clock() >= State.nextBoardVisit then
+                visitQuestBoard("turnin", alive)
+            end
+            return
+        end
+        State.questText = nil
+        if (questHintVisible() or not State.questAccepted) and os.clock() >= State.nextBoardVisit then
+            visitQuestBoard("accept", alive)
+        end
         return
     end
-    local k = CONFIG.Quest.KillsPerCycle
-    if (k > 0 and State.killsSinceQuest >= k) or os.clock() >= State.nextTurnInAt then
-        questTurnIn(alive)
-        waitWhile(rng:NextNumber(0.8, 2), alive)
-        questAccept(alive)
+
+    -- Caminho 3: NPC gravado
+    if CONFIG.Quest.NpcPos then
+        if not State.questAccepted then questAccept(alive); return end
+        local k = CONFIG.Quest.KillsPerCycle
+        if (k > 0 and State.killsSinceQuest >= k) or os.clock() >= State.nextTurnInAt then
+            questTurnIn(alive)
+            waitWhile(rng:NextNumber(0.8, 2), alive)
+            questAccept(alive)
+        end
+        return
     end
+    warnOnce("noquest", "Auto-quest sem dados: ligue 'Quadro automatico' ou grave QuestAccept/NPC.")
 end
 
 local function floorUp(alive)
@@ -1195,12 +1712,20 @@ end
 local function fightTarget(model, mobHum, mobRoot)
     State.status = "Indo ate " .. model.Name
     local t0 = os.clock()
+    local damaged = false            -- tiramos vida deste mob?
+    local lastHealth = mobHum.Health
+    local methodStart, currentMethod = nil, nil
+    local hitSinceMethod = false     -- tiramos vida desde que o metodo atual comecou?
     while farmAlive() do
         local char, hum, root = getCharacter()
         if not char then return end
+        if mobHum.Health < lastHealth - 0.01 then damaged, hitSinceMethod = true, true end
+        lastHealth = mobHum.Health
         if mobHum.Health <= 0 or not model.Parent or not mobRoot.Parent then
-            State.kills += 1
-            State.killsSinceQuest += 1
+            if damaged then -- so conta abate se o mob perdeu vida enquanto lutavamos
+                State.kills += 1
+                State.killsSinceQuest += 1
+            end
             return
         end
         if os.clock() - t0 > CONFIG.Farm.TargetTimeout then return end
@@ -1210,9 +1735,25 @@ local function fightTarget(model, mobHum, mobRoot)
         if dist > CONFIG.Farm.AttackRange then
             if not approachMob(hum, root, mobRoot) then return end
         else
-            State.status = "Atacando " .. model.Name
-            faceTarget(root, mobRoot.Position)
-            attackOnce(char, model)
+            if CONFIG.Farm.MoveMode == "Fly" then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
+            autoLearnAttack()
+            State.status = "Atacando " .. baseName(model.Name)
+            local method = attackOnce(char, model)
+            if method ~= currentMethod then currentMethod, methodStart, hitSinceMethod = method, os.clock(), false end
+            -- Batendo ha NoDamageTimeout s sem tirar vida: este metodo nao funciona neste jogo.
+            if hitSinceMethod then
+                methodStart = os.clock() -- funcionou: reinicia a janela
+                hitSinceMethod = false
+            elseif os.clock() - methodStart > CONFIG.Farm.NoDamageTimeout then
+                State.attackFailed[method] = true
+                if method == "Remote" and State.autoLearned then
+                    CONFIG.Bindings.Attack = nil
+                    State.autoLearned = false
+                    markDirty()
+                end
+                notify("Ataque por " .. method .. " nao tirou vida; trocando de metodo.")
+                currentMethod = nil
+            end
             useSkills(model)
             if not waitWhile(humanDelay(CONFIG.Farm.AttackDelay), farmAlive) then return end
         end
@@ -1233,6 +1774,7 @@ local function farmLoop()
 
         if healthPercent(hum) < CONFIG.Safety.LowHealthPercent then
             State.status = "Vida baixa, esperando regenerar"
+            flyStop()
             hum:MoveTo(root.Position)
             while farmAlive() and getCharacter() and healthPercent(hum) < CONFIG.Safety.ResumeHealthPercent do
                 task.wait(0.5)
@@ -1242,6 +1784,7 @@ local function farmLoop()
 
         if otherPlayerNear(root.Position) then
             State.status = "Jogador por perto, pausado"
+            flyStop()
             task.wait(rng:NextNumber(2, 4))
             continue
         end
@@ -1250,6 +1793,7 @@ local function farmLoop()
             local h = CONFIG.Human
             local len = rng:NextNumber(h.BreakLengthMin, h.BreakLengthMax)
             State.status = ("Pausa humana (%ds)"):format(math.floor(len))
+            flyStop()
             waitWhile(len, farmAlive)
             scheduleBreak()
             continue
@@ -1272,6 +1816,7 @@ local function farmLoop()
             end
         else
             collectNearbyLoot(farmAlive)
+            flyStop()
             State.status = "Sem alvos por perto"
             waitWhile(rng:NextNumber(1.5, 3), farmAlive)
         end
@@ -1469,7 +2014,6 @@ end
 ------------------------------------------------------------------------------------------------
 -- ESP
 ------------------------------------------------------------------------------------------------
-local gui -- ScreenGui (criado na UI)
 local espFolder
 local ESP = { objects = {} }
 
@@ -1771,7 +2315,7 @@ header.Font = Enum.Font.GothamBold
 header.TextSize = 14
 header.TextColor3 = COLORS.text
 header.TextXAlignment = Enum.TextXAlignment.Left
-header.Text = "Ascendia Hub v2   F6 farm | End sair | RCtrl esconder"
+header.Text = "Ascendia Hub v3   F6 farm | End sair | RCtrl esconder"
 header.Parent = window
 
 local statusBar = Instance.new("TextLabel")
@@ -1960,6 +2504,7 @@ local function setFarming(on)
     State.farming = on
     if not on then
         stopTween()
+        flyStop()
         State.status = "Parado"
         local _, hum, root = getCharacter()
         if hum and root then hum:MoveTo(root.Position) end
@@ -1996,13 +2541,36 @@ listInput(pFarm, "Alvos (vazio = todos)", CONFIG.Farm, "TargetNames")
 listInput(pFarm, "Ignorar", CONFIG.Farm, "IgnoreNames")
 uiLabel(pFarm, "", function() return "Pasta de inimigos: " .. Codec.pathString(CONFIG.Farm.EnemyFolder) end)
 uiButton(pFarm, "Limpar pasta de inimigos", function() CONFIG.Farm.EnemyFolder = nil; markDirty() end)
+local ATTACK_MODES = { "Auto", "Button", "Action", "Tool", "Click" }
 local modeBtn = uiButton(pFarm, "", function()
-    CONFIG.Farm.AttackMode = (CONFIG.Farm.AttackMode == "Tool") and "Click" or "Tool"
+    local i = table.find(ATTACK_MODES, CONFIG.Farm.AttackMode) or 0
+    CONFIG.Farm.AttackMode = ATTACK_MODES[i % #ATTACK_MODES + 1]
+    table.clear(State.attackFailed)
     markDirty()
 end)
 table.insert(updaters, function()
-    modeBtn.Text = "Ataque sem remote: " .. CONFIG.Farm.AttackMode .. " (clique troca)"
+    modeBtn.Text = "Modo de ataque: " .. CONFIG.Farm.AttackMode .. " (clique troca)"
 end)
+uiLabel(pFarm, "", function()
+    local failed = {}
+    for m in pairs(State.attackFailed) do table.insert(failed, m) end
+    return ("Usando agora: %s   Sem dano: %s"):format(State.attackUsed, #failed > 0 and table.concat(failed, ", ") or "-")
+end)
+uiToggle(pFarm, "Aprender remote de ataque sozinho", function() return CONFIG.Farm.AutoLearnAttack end,
+    function(v) CONFIG.Farm.AutoLearnAttack = v; State.autoLearnTried = false end)
+uiSection(pFarm, "Movimento ate o mob")
+local moveBtn = uiButton(pFarm, "", function()
+    CONFIG.Farm.MoveMode = (CONFIG.Farm.MoveMode == "Fly") and "Walk" or "Fly"
+    if CONFIG.Farm.MoveMode ~= "Fly" then flyStop() end
+    markDirty()
+end)
+table.insert(updaters, function()
+    moveBtn.Text = (CONFIG.Farm.MoveMode == "Fly") and "Movimento: VOAR ate o mob (clique troca)"
+        or "Movimento: ANDAR (Pathfinding) (clique troca)"
+end)
+numInput(pFarm, "Velocidade do voo (studs/s)", CONFIG.Farm, "FlySpeed", 16, 150)
+numInput(pFarm, "Distancia do mob (studs)", CONFIG.Farm, "FlyDistance", 1, 15)
+numInput(pFarm, "Altura sobre o mob", CONFIG.Farm, "FlyHeight", -5, 15)
 uiInput(pFarm, "Arma (nome exato)", function() return CONFIG.Farm.WeaponName or "" end,
     function(t) CONFIG.Farm.WeaponName = (t ~= "" and t) or nil end)
 numInput(pFarm, "Distancia max. do alvo", CONFIG.Farm, "MaxTargetDistance", 20, 1000)
@@ -2022,6 +2590,14 @@ end)
 local pQuest = newTab("Quest")
 uiToggle(pQuest, "Auto-quest (roda junto com o farm)", function() return CONFIG.Quest.Enabled end,
     function(v) CONFIG.Quest.Enabled = v; State.questAccepted = false end)
+uiToggle(pQuest, "Quadro de quests automatico (sem gravar)", function() return CONFIG.Quest.AutoBoard end,
+    function(v) CONFIG.Quest.AutoBoard = v end)
+uiLabel(pQuest, "", function()
+    return "Quest lida da tela: " .. (State.questText or "nenhuma") .. "   Alvo: " .. (State.questMob or "-")
+end)
+uiButton(pQuest, "Ir ao quadro agora", function()
+    manualTask(function(alive) visitQuestBoard("accept", alive) end)
+end, COLORS.act)
 uiLabel(pQuest, "", function()
     return ("Aceitar: %s\nEntregar: %s\nNPC: %s"):format(bindingLine("QuestAccept"), bindingLine("QuestTurnIn"),
         CONFIG.Quest.NpcPos and Codec.pathString(CONFIG.Quest.NpcPath) or "nao gravado")
@@ -2251,6 +2827,7 @@ local function unload()
     for k in pairs(State.rolling) do State.rolling[k] = false end
     Learn.enabled = false
     stopTween()
+    flyStop()
     if configDirty then saveConfig() end
     if Learn.hooked and Learn.oldNamecall and type(hookmetamethod) == "function" then
         -- O hook fica inerte (Learn.enabled=false) mesmo se a restauracao falhar.
@@ -2286,6 +2863,11 @@ connect(UserInputService.InputBegan, function(input, processed)
     end
 end)
 
+connect(RunService.Heartbeat, function(dt)
+    local ok, err = pcall(flyStep, dt)
+    if not ok then warnOnce("fly", "Erro no voo: " .. tostring(err)); flyStop() end
+end)
+
 -- Anti-AFK: responde ao Idled do proprio Roblox (dispara apos ~20 min sem entrada).
 connect(LocalPlayer.Idled, function()
     VirtualUser:CaptureController()
@@ -2294,6 +2876,7 @@ end)
 
 connect(LocalPlayer.CharacterAdded, function()
     stopTween()
+    flyStop()
     State.mountedChar = nil
 end)
 
