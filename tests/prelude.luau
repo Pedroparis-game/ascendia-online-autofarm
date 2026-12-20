@@ -147,7 +147,7 @@ local PARENTS = {
 local EVENTS = {
     MouseButton1Click = true, MouseButton2Click = true, MouseButton1Down = true, MouseButton1Up = true, Activated = true,
     InputBegan = true, InputChanged = true, InputEnded = true, FocusLost = true, DescendantAdded = true,
-    DescendantRemoving = true, Heartbeat = true, Idled = true, CharacterAdded = true, Completed = true, Changed = true,
+    DescendantRemoving = true, Heartbeat = true, Idled = true, CharacterAdded = true, Completed = true, Changed = true, Died = true,
 }
 local DEFAULTS = { Visible = true, Enabled = true, Health = 100, MaxHealth = 100, WalkSpeed = 16, CanCollide = true,
     MaxActivationDistance = 10, HoldDuration = 0, ActionText = "", ObjectText = "", Text = "",
@@ -278,6 +278,7 @@ IMT.__newindex = function(o, k, v)
     local old = d.props[k]
     d.props[k] = v
     if old ~= v and d.propSignals[k] then d.propSignals[k]:Fire() end
+    if k == "Health" and o.ClassName == "Humanoid" and (old or 100) > 0 and v <= 0 and d.props.Died then d.props.Died:Fire() end
 end
 
 function Instance.new(cls, parent)

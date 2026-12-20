@@ -9,6 +9,54 @@ runSim(1)
 local H = genv.__AscendiaHub
 check("script carrega e publica a API", H ~= nil)
 local T, CONFIG, State = H._test, H.Config, H.State
+local QM, AT = T.QuestMachine, T.AttackTune
+
+-- 0) Funcoes puras novas da v5
+do
+    local mobs = { "Slime", "Direwolf" }
+    local o1 = QM.parseOffer("Slime Hunt Defeat 3 Slimes Reward: 120 XP Accept", mobs)
+    check("oferta: 'Defeat 3 Slimes ... 120 XP'", o1 and o1.kills == 3 and o1.xp == 120 and o1.mob == "Slime",
+        o1 and (tostring(o1.kills) .. "/" .. tostring(o1.xp) .. "/" .. tostring(o1.mob)))
+    local o2 = QM.parseOffer("Kill Direwolf 0/2  +1,500 Exp", mobs)
+    check("oferta: '0/2 ... +1,500 Exp'", o2 and o2.kills == 2 and o2.xp == 1500 and o2.mob == "Direwolf")
+    local o3 = QM.parseOffer("XP: 80  Hunt 6 Slime", mobs)
+    check("oferta: 'XP: 80  Hunt 6 Slime'", o3 and o3.kills == 6 and o3.xp == 80)
+    check("oferta sem numeros = nil", QM.parseOffer("Accept", mobs) == nil)
+    local offers = {
+        { id = "A", xp = 120, kills = 3, mob = "Slime" }, { id = "B", xp = 200, kills = 8, mob = "Slime" },
+        { id = "C", xp = 300, kills = 2, mob = "Direwolf" }, { id = "D", xp = 100, kills = 5, mob = "Slime" },
+    }
+    local function ids(list) local t = {} for _, o in ipairs(list) do table.insert(t, o.id) end return table.concat(t) end
+    check("ranking XP por abate = CABD", ids(QM.rankOffers(offers, "XpPerKill")) == "CABD", ids(QM.rankOffers(offers, "XpPerKill")))
+    check("ranking mais XP = CBAD", ids(QM.rankOffers(offers, "MostXp")) == "CBAD")
+    check("ranking menos abates = CADB", ids(QM.rankOffers(offers, "Fastest")) == "CADB")
+    local near = ids(QM.rankOffers(offers, "Nearest", function(m) return m == "Slime" and 20 or 400 end))
+    check("ranking mob mais perto: Slimes antes do Direwolf", string.sub(near, 4, 4) == "C", near)
+    check("altura: sem dano desce 1,5", QM.adaptHeight(7, "nodamage", 3, 14) == 5.5)
+    check("altura: dano sobe 2 e respeita o maximo", QM.adaptHeight(13, "hurt", 3, 14) == 14)
+    check("altura: nao passa do minimo", QM.adaptHeight(3.5, "nodamage", 3, 14) == 3)
+    -- servidor com cooldown 0,2 s que IGNORA cliques adiantados: o melhor intervalo e 0,24
+    local samples = {}
+    for _, iv in ipairs(AT.STEPS) do
+        local eff = math.ceil(0.2 / iv - 1e-9) * iv
+        table.insert(samples, { interval = iv, dps = 10 / eff })
+        if AT.done(samples) then break end
+    end
+    check("calibracao para quando o dano para de subir", #samples <= 6, tostring(#samples))
+    check("calibracao escolhe 0,24 s com cooldown 0,2", AT.choose(samples) == 0.24, tostring(AT.choose(samples)))
+    local free = {}
+    for _, iv in ipairs(AT.STEPS) do table.insert(free, { interval = iv, dps = 10 / iv }); if AT.done(free) then break end end
+    check("sem limite no servidor: usa o mais rapido medido", AT.choose(free) == 0.08, tostring(AT.choose(free)))
+    check("XP: ganho simples", QM.xpGain({ a = 100, b = 546 }, { a = 150, b = 546 }) == 50)
+    check("XP: virada de nivel", QM.xpGain({ a = 500, b = 546 }, { a = 30, b = 600 }) == 76)
+    local base = { questEnabled = true, boardReady = true, maxActive = 3, questMobs = { "Slime" }, questMobVisible = true,
+        anyMobVisible = true }
+    local function with(t) local o = table.clone(base) for k, v in pairs(t) do o[k] = v end return o end
+    check("decide: 1 de 3 quests -> pega mais", QM.decide(with({ quests = { { cur = 0, max = 3 } } })) == "GET_QUEST")
+    check("decide: quadro cheio -> farma", QM.decide(with({ quests = { { cur = 0, max = 3 } }, boardFull = true })) == "FARM_QUEST")
+    check("decide: 3 de 3 -> farma", QM.decide(with({ quests = { { cur = 0, max = 3 }, { cur = 1, max = 8 }, { cur = 0, max = 2 } } })) == "FARM_QUEST")
+    check("decide: uma das 3 completa -> entrega", QM.decide(with({ quests = { { cur = 3, max = 3 }, { cur = 1, max = 8 } } })) == "TURN_IN")
+end
 
 -- 1) GUI: todos os sliders/seletores com valor padrao valido
 local badSliders = {}
@@ -96,6 +144,18 @@ check("carregar perfil restaura valores", CONFIG.Farm.FlySpeed == 99, tostring(C
 check("carregar perfil mantem as tabelas ligadas a UI", CONFIG.Farm == farmTable and CONFIG.Farm.AttackDelay == delayTable)
 CONFIG.Farm.FlySpeed = 70
 local _ = saveOk
+-- perfil salvo pela v4: carrega, mantem gravacoes e troca o voo para "em cima do mob"
+SIM.files["AscendiaHub/profiles/velho.json"] = service("HttpService"):JSONEncode({ Version = 4,
+    Farm = { FlyHeight = 0, FlyDistance = 4, FlySpeed = 88 }, Bindings = { Attack = { path = { "x" }, method = "FireServer", n = 0, args = {} } } })
+for _, inp in ipairs(T.registry.inputs) do if inp.label == "Nome do perfil" then inp.set("velho") end end
+press(findButton("Carregar este nome"))
+check("perfil da v4 migra: mantem gravacao e velocidade, voo vai para cima",
+    CONFIG.Farm.FlyHeight == 7 and CONFIG.Farm.FlyDistance == 0 and CONFIG.Farm.FlySpeed == 88 and CONFIG.Bindings.Attack ~= nil,
+    ("altura=%s dist=%s vel=%s"):format(tostring(CONFIG.Farm.FlyHeight), tostring(CONFIG.Farm.FlyDistance), tostring(CONFIG.Farm.FlySpeed)))
+CONFIG.Bindings.Attack = nil
+CONFIG.Farm.FlySpeed = 70
+for _, inp in ipairs(T.registry.inputs) do if inp.label == "Nome do perfil" then inp.set("teste") end end
+CONFIG.Profile = "teste"
 
 -- 5) Ciclo completo no mundo simulado: quest -> mobs da quest -> entregar, em loop
 CONFIG.Human.BreakEveryMin, CONFIG.Human.BreakEveryMax = 99999, 99999
@@ -104,11 +164,11 @@ CONFIG.Farm.AutoLearnAttack = false
 T.setFarming(true)
 SIM.trace = {}
 for _ = 1, 48 do
-    runSim(5)
+    for _ = 1, 10 do runSim(0.5); SIM.maxActive = math.max(SIM.maxActive or 0, #WORLD.active) end
     local mobsAlive = 0
     for _ in pairs(WORLD.mobs) do mobsAlive += 1 end
     table.insert(SIM.trace, ("t=%.0f acao=%s status=%s quest=%s kills=%d pos=%.0f,%.0f mobs=%d"):format(SIM.time,
-        tostring(State.action), State.status, WORLD.quest and (WORLD.quest.cur .. "/" .. WORLD.quest.max) or "-",
+        tostring(State.action), State.status, tostring(State.questText),
         WORLD.kills, root.Position.X, root.Position.Z, mobsAlive))
 end
 T.setFarming(false)
@@ -120,15 +180,31 @@ check(("quests entregues no mundo simulado: %d"):format(WORLD.completed), WORLD.
     ("quest=%s, prompts=%s, longe=%s"):format(WORLD.quest and (WORLD.quest.cur .. "/" .. WORLD.quest.max) or "nil",
     tostring(SIM.promptsFired), tostring(SIM.promptTooFar)))
 check("contador de abates do hub bate com o mundo", State.kills == WORLD.kills, State.kills .. " vs " .. WORLD.kills)
-check("leu o alvo da quest na tela (Slime)", State.questMob == "Slime", tostring(State.questMob))
-check("parar o farm solta o voo", true)
+check("primeira visita aceitou as 3 melhores (C, A, B) e nunca a pior (D)",
+    table.concat(WORLD.acceptLog, "", 1, math.min(3, #WORLD.acceptLog)) == "CAB", table.concat(WORLD.acceptLog, ","))
+local maxActiveSeen = State.maxActiveSeen or 0
+check("chegou a 3 quests ativas ao mesmo tempo", (SIM.maxActive or 0) == 3, tostring(SIM.maxActive))
+check("nunca tentou aceitar alem do limite do quadro", (SIM.acceptRefused or 0) == 0, tostring(SIM.acceptRefused))
+check(("matou mobs das duas quests (Slime %d, Direwolf %d)"):format(WORLD.killsByKind.Slime or 0, WORLD.killsByKind.Direwolf or 0),
+    (WORLD.killsByKind.Slime or 0) >= 5 and (WORLD.killsByKind.Direwolf or 0) >= 2)
+check(("voando em cima: dano levado %.0f (mob bate a 4 st de altura)"):format(SIM.damageTaken), SIM.damageTaken < 25)
+check(("velocidade medida: %s s (servidor aceita 1 golpe a cada 0,2 s)"):format(tostring(CONFIG.Farm.CalibratedInterval)),
+    CONFIG.Farm.CalibratedInterval ~= nil and CONFIG.Farm.CalibratedInterval >= 0.2 and CONFIG.Farm.CalibratedInterval <= 0.3)
+check(("XP/h: hub contou %d de %d de XP"):format(State.xpGained or 0, WORLD.xpTotal),
+    (State.xpGained or 0) > 0 and math.abs((State.xpGained or 0) - WORLD.xpTotal) <= 330)
+check("nao bateu no mob disputado por outro jogador", WORLD.contestedHits == 0, tostring(WORLD.contestedHits))
+local _ = maxActiveSeen
 
 -- 5b) Vida baixa: para de lutar e espera regenerar
 T.setFarming(true)
 runSim(2)
+SIM.freezeWorld = true -- sem regenerar enquanto mede
 hum.Health = 20
-runSim(3)
-check("vida baixa -> acao REST", State.action == "REST", tostring(State.action))
+local restAt
+for i = 1, 30 do runSim(0.5); if State.action == "REST" then restAt = i * 0.5 break end end
+check(("vida baixa -> acao REST (em %s s; termina o clique no quadro se estiver nele)"):format(tostring(restAt)),
+    State.action == "REST", tostring(State.action))
+SIM.freezeWorld = false
 hum.Health = 95
 runSim(4)
 check("vida recuperada -> volta a farmar", State.action ~= "REST", tostring(State.action))
@@ -137,11 +213,78 @@ check("vida recuperada -> volta a farmar", State.action ~= "REST", tostring(Stat
 SIM.buttonBroken = true
 SIM.toolActivations = 0
 runSim(30)
-check("sem dano pelo botao -> marca Button como falho", State.attackFailed.Button == true)
+local buttonFailedLogged = false
+for _, w in ipairs(SIM.logs) do if string.find(w, "Ataque por Button nao tirou vida", 1, true) then buttonFailedLogged = true end end
+check("sem dano pelo botao -> marca Button como falho", buttonFailedLogged)
 check("troca para Tool:Activate", (SIM.toolActivations or 0) > 0, tostring(SIM.toolActivations))
 SIM.buttonBroken = false
 T.setFarming(false)
+table.clear(State.attackFailed) -- o botao voltou a funcionar (como o botao 'Resetar metodos' da aba Combate)
 runSim(1)
+
+-- 5d) Lado do mob, sem altura: leva dano (prova que o mundo bate e que a altura e que protege)
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.AdaptiveHeight, CONFIG.Farm.FlyHeightMin = 0, 3, false, 0
+hum.Health = 100
+SIM.damageTaken = 0
+SIM.dmgPerHit = 2 -- lutas longas (15 golpes por mob) para medir o dano recebido
+T.setFarming(true)
+runSim(30)
+T.setFarming(false)
+check(("controle: no chao ao lado do mob levou %.0f de dano"):format(SIM.damageTaken), SIM.damageTaken > 30)
+-- 5e) Altura automatica: comeca no chao, leva dano e sobe sozinha
+CONFIG.Farm.AdaptiveHeight = true
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+hum.Health = 100
+T.setFarming(true)
+runSim(30)
+SIM.damageTaken = 0
+runSim(30)
+T.setFarming(false)
+check(("altura automatica subiu: Slime %.1f st"):format(State.heightFor.Slime or -1), (State.heightFor.Slime or 0) >= 4)
+check(("depois de subir quase nao leva dano: %.0f"):format(SIM.damageTaken), SIM.damageTaken < 20)
+-- 5f) Alto demais (14 st, fora do alcance do golpe de 8): desce sozinho ate acertar
+for k in pairs(State.heightFor) do State.heightFor[k] = nil end
+CONFIG.Farm.FlyHeight, CONFIG.Farm.FlyDistance, CONFIG.Farm.FlyHeightMin = 14, 0, 3
+SIM.dmgPerHit = 10
+hum.Health = 100
+local k0 = WORLD.kills
+T.setFarming(true)
+runSim(40)
+T.setFarming(false)
+check(("alto demais desce e volta a matar: %d abates, Slime %.1f st"):format(WORLD.kills - k0, State.heightFor.Slime or -1),
+    WORLD.kills - k0 >= 3 and (State.heightFor.Slime or 99) <= 8)
+CONFIG.Farm.FlyHeight = 7
+runSim(1)
+
+-- 5g) Parar depois de X minutos
+CONFIG.Safety.StopAfterMin = 1
+hum.Health = 100
+T.setFarming(true)
+runSim(59)
+check("ainda farmando antes de 1 minuto", State.farming == true)
+runSim(21)
+check("para sozinho depois de 1 minuto", State.farming == false and string.find(State.status, "min", 1, true) ~= nil, State.status)
+CONFIG.Safety.StopAfterMin = 0
+
+-- 5h) Protecao contra mortes: 1 morte com limite 1 para o farm
+CONFIG.Safety.MaxDeaths = 1
+T.setFarming(true)
+runSim(2)
+hum.Health = 0
+runSim(1)
+check("morrer demais para o farm", State.farming == false and string.find(State.status, "morreu", 1, true) ~= nil, State.status)
+hum.Health = 100
+CONFIG.Safety.MaxDeaths = 3
+runSim(1)
+
+-- 5i) Modo leve desliga e religa o 3D
+local leve
+for _, t in ipairs(T.registry.toggles) do if t.label == "Modo leve" then leve = t end end
+press(leve.button)
+check("modo leve desliga o render 3D", SIM.render3d == false, tostring(SIM.render3d))
+press(leve.button)
+check("modo leve desligado religa o 3D", SIM.render3d == true, tostring(SIM.render3d))
 
 -- 6) Panico e descarregar
 T.setFarming(true)

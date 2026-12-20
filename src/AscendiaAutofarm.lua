@@ -1,5 +1,5 @@
 --[[
-    Ascendia Hub v4 - arquivo unico (cole no executor; sem dependencias externas)
+    Ascendia Hub v5 - arquivo unico (cole no executor; sem dependencias externas)
     Jogo: https://www.roblox.com/games/99739404483021/Ascendia-Online  (Joycade Studios)
 
     FILOSOFIA: nada de nomes de remote/pasta inventados. Tudo que depende do jogo e
@@ -22,7 +22,7 @@
 -- CONFIG padrao (valores salvos em AscendiaHub/config.json sobrescrevem estes)
 ------------------------------------------------------------------------------------------------
 local DEFAULT_CONFIG = {
-    Version = 4,
+    Version = 5,
     PlaceIds = { 99739404483021 }, -- confirmado: link oficial do jogo
 
     Farm = {
@@ -38,14 +38,22 @@ local DEFAULT_CONFIG = {
         TargetTimeout = 35,
         MoveMode = "Fly",  -- "Fly" (voa direto ate o mob) | "Walk" (Pathfinding)
         FlySpeed = 70,     -- studs/s (nao e teleporte; ~4x a caminhada padrao)
-        FlyDistance = 4,   -- distancia do mob enquanto bate
-        FlyHeight = 0,     -- altura relativa ao mob
+        FlyDistance = 0,   -- distancia horizontal do mob enquanto bate (0 = bem em cima)
+        FlyHeight = 7,     -- altura sobre o mob (acima do alcance do golpe dele)
+        AdaptiveHeight = true, -- sem dano desce, levando dano sobe; lembra a melhor altura de cada tipo de mob
+        FlyHeightMin = 3, FlyHeightMax = 14,
+        LookDown = true,   -- inclina o personagem para o mob (golpe com hitbox na frente acerta de cima)
         NoDamageTimeout = 6, -- s batendo sem tirar vida -> troca o metodo de ataque
         TargetPriority = "Nearest", -- "Nearest" (mais perto) | "LowestHP" (menos vida)
         AutoEquip = true,           -- equipa a arma sozinho (Tool da mochila ou botao Unsheathe/Equip)
         FarmOthersWhenNoQuestMob = true, -- sem mob da quest por perto, bate no que tiver
         QuestSearchDistance = 1500, -- ate onde procura o mob da quest
         AttackDelay = { mean = 0.26, sd = 0.06, min = 0.16, max = 0.45 },
+        AttackSpeed = "Auto", -- "Normal" (AttackDelay) | "Fast" (FastDelay) | "Auto" (mede o que o servidor aceita)
+        FastDelay = { mean = 0.12, sd = 0.02, min = 0.08, max = 0.2 },
+        CalibratedInterval = nil, -- s; medido pelo modo Auto (salvo no perfil)
+        SkipContested = true,     -- pula mob que outro jogador esta batendo
+        ContestRadius = 14,
     },
     Skills = {
         Enabled = false,
@@ -65,6 +73,8 @@ local DEFAULT_CONFIG = {
         NpcPath = nil, NpcPos = nil, -- aprendido em "Gravar NPC de quest"
         KillsPerCycle = 0,            -- 0 = so pela GUI; >0 = entrega apos N abates se a GUI nao mostrar progresso
         BoardCooldown = 20,           -- s minimos entre duas visitas ao quadro
+        MaxActive = 3,                -- quests ao mesmo tempo (informado pelo usuario: o jogo deixa ate 3)
+        Choose = "XpPerKill",         -- XpPerKill | MostXp | Fastest | Nearest
         TurnInEvery = { mean = 180, sd = 40, min = 90, max = 300 },
     },
     Floor = {
@@ -101,8 +111,11 @@ local DEFAULT_CONFIG = {
         LowHealthPercent = 30,
         ResumeHealthPercent = 85,
         PlayerNearPause = 0,
-        RemoteBudgetPerSec = 5,
+        RemoteBudgetPerSec = 8,
+        StopAfterMin = 0,  -- para o farm sozinho apos N minutos (0 = nunca)
+        MaxDeaths = 3,     -- mortes em 5 min que fazem o farm parar (0 = nunca)
     },
+    Perf = { LowGraphics = false, FpsCap = 30 },
     Keys = { Toggle = "F6", Minimize = "RightControl", Panic = "Delete", Unload = "End" },
     UI = { Scale = 1, Accent = "Roxo", StartMinimized = false, Notifications = true },
     Profile = "default",
@@ -137,7 +150,7 @@ local FEATURE_RULES = {
 }
 -- Intervalo minimo entre duas chamadas da mesma funcao (segundos).
 local FEATURE_MIN_INTERVAL = {
-    Attack = 0.15, Skill1 = 1, Skill2 = 1, Skill3 = 1, Skill4 = 1,
+    Attack = 0.07, Skill1 = 1, Skill2 = 1, Skill3 = 1, Skill4 = 1,
     RedeemCode = 2.5, RollRace = 1.5, RollLineage = 1.5, RollBlessing = 1.5,
     Collect = 0.4,
 }
@@ -289,6 +302,14 @@ local function parseProgress(text)
     return a, b
 end
 
+local function findAnyIn(text, list)
+    local lower = string.lower(text)
+    for _, pat in ipairs(list) do
+        if pat ~= "" and string.find(lower, string.lower(pat), 1, true) then return pat end
+    end
+    return nil
+end
+
 -- Maquina de estados do farm (pura: so decide; quem executa e o farmLoop).
 -- o = observacoes do mundo; retorna acao, motivo.
 local QuestMachine = {}
@@ -296,21 +317,114 @@ function QuestMachine.decide(o)
     if o.lowHealth then return "REST", "vida baixa" end
     if o.playerNear then return "WAIT", "jogador por perto" end
     if o.breakDue then return "BREAK", "pausa humana" end
-    local complete = o.progress ~= nil and o.progress.cur >= o.progress.max
+    local quests = o.quests or (o.progress and { o.progress }) or {}
+    local anyComplete, open = false, 0
+    for _, q in ipairs(quests) do
+        if q.cur >= q.max then anyComplete = true else open += 1 end
+    end
+    local hasMob = o.questMob ~= nil or (o.questMobs ~= nil and #o.questMobs > 0)
     if o.questEnabled then
-        if complete and o.boardReady then return "TURN_IN", "quest completa" end
-        if not o.progress and (o.hintNewQuest or not o.hasQuest) and o.boardReady then
+        if anyComplete and o.boardReady then return "TURN_IN", "quest completa" end
+        if #quests == 0 and (o.hintNewQuest or not o.hasQuest) and o.boardReady then
             return "GET_QUEST", "sem quest ativa"
         end
-        if o.questMob and not complete then
+        if #quests > 0 and #quests < (o.maxActive or 1) and not o.boardFull and o.boardReady then
+            return "GET_QUEST", ("pegando mais quests (%d/%d)"):format(#quests, o.maxActive)
+        end
+        if hasMob and (open > 0 or #quests == 0) then
             if o.questMobVisible then return "FARM_QUEST", "mob da quest a vista" end
             if o.questMobRemembered then return "SEEK_QUEST", "indo onde o mob da quest apareceu" end
         end
     end
-    if o.anyMobVisible and (not o.questEnabled or o.farmOthers or not o.questMob or complete) then
+    if o.anyMobVisible and (not o.questEnabled or o.farmOthers or not hasMob or (#quests > 0 and open == 0)) then
         return "FARM_ANY", "mob mais proximo"
     end
     return "SEARCH", "sem alvos por perto"
+end
+
+-- Le uma oferta de quest do quadro: XP de recompensa, abates pedidos e o mob. Pura.
+-- Formatos aceitos (o texto real do jogo nao foi medido): "Defeat 5 Slimes", "0/5", "150 XP", "XP: 150", "+150 Exp".
+local KILL_VERBS = { "defeat", "kill", "slay", "hunt", "derrote", "derrotar", "mate", "matar", "elimine" }
+function QuestMachine.parseOffer(text, mobNames)
+    local lower = string.lower(text)
+    local xp = string.match(lower, "(%d[%d,%.]*)%s*e?xp") or string.match(lower, "e?xp%s*[:%+]?%s*(%d[%d,%.]*)")
+    xp = xp and tonumber((string.gsub(xp, "[,%.]", ""))) or nil
+    local kills
+    for _, v in ipairs(KILL_VERBS) do
+        local n = string.match(lower, v .. "%s+(%d+)")
+        if n then kills = tonumber(n); break end
+    end
+    if not kills then
+        local _, b = string.match(lower, "(%d+)%s*/%s*(%d+)")
+        kills = tonumber(b)
+    end
+    local mob = mobNames and findAnyIn(text, mobNames) or nil
+    if not kills and mob then
+        local n = string.match(lower, "(%d+)%s+" .. string.lower(mob))
+        kills = tonumber(n)
+    end
+    if kills and (kills <= 0 or kills > 10000) then kills = nil end
+    if not kills and not xp then return nil end
+    return { xp = xp, kills = kills, mob = mob, text = text }
+end
+
+-- Ordena ofertas pela melhor primeiro. dist(mob) -> distancia conhecida ou nil. Pura.
+function QuestMachine.rankOffers(offers, criterion, dist)
+    local function score(o)
+        local xp, k = o.xp or 0, o.kills or 10
+        if criterion == "MostXp" then return xp end
+        if criterion == "Fastest" then return -k end
+        if criterion == "Nearest" then
+            local d = o.mob and dist and dist(o.mob)
+            return d and -d or -1e9
+        end
+        return xp / math.max(k, 1)
+    end
+    local list = table.clone(offers)
+    table.sort(list, function(a, b)
+        local sa, sb = score(a), score(b)
+        if sa ~= sb then return sa > sb end
+        return (a.xp or 0) / math.max(a.kills or 10, 1) > (b.xp or 0) / math.max(b.kills or 10, 1)
+    end)
+    return list
+end
+
+-- Altura adaptativa sobre o mob. ev: "nodamage" (nao acertamos) | "hurt" (levamos dano). Pura.
+function QuestMachine.adaptHeight(h, ev, minH, maxH)
+    if ev == "nodamage" then return math.max(minH, h - 1.5) end
+    if ev == "hurt" then return math.min(maxH, h + 2) end
+    return math.clamp(h, minH, maxH)
+end
+
+-- Calibracao da velocidade de ataque: amostras { interval, dps } do mais lento ao mais rapido.
+-- O servidor limita o dano por segundo; bater mais rapido que esse limite so gasta pedidos.
+local AttackTune = { STEPS = { 0.40, 0.30, 0.24, 0.19, 0.15, 0.12, 0.10, 0.08 }, STAGE_TIME = 3 }
+function AttackTune.done(samples)
+    local n = #samples
+    if n >= #AttackTune.STEPS then return true end
+    if n < 3 then return false end
+    local bestBefore = 0
+    for i = 1, n - 2 do bestBefore = math.max(bestBefore, samples[i].dps) end
+    -- dois passos seguidos sem ganhar 8%: chegou no limite do servidor
+    return samples[n].dps < bestBefore * 1.08 and samples[n - 1].dps < bestBefore * 1.08
+end
+function AttackTune.choose(samples)
+    local best = 0
+    for _, sm in ipairs(samples) do best = math.max(best, sm.dps) end
+    if best <= 0 then return nil end
+    local pick
+    for _, sm in ipairs(samples) do
+        if sm.dps >= best * 0.92 and (not pick or sm.interval > pick) then pick = sm.interval end
+    end
+    return pick
+end
+
+-- Ganho de XP entre duas leituras "Xp. a / b"; trata a virada de nivel. Pura.
+function QuestMachine.xpGain(prev, cur)
+    if not prev or not cur then return 0 end
+    if cur.b == prev.b and cur.a >= prev.a then return cur.a - prev.a end
+    if cur.a < prev.a or cur.b ~= prev.b then return math.max(0, prev.b - prev.a) + cur.a end
+    return 0
 end
 
 -- Escolhe o alvo numa lista {d=distancia, hp=vida}. Pura.
@@ -328,13 +442,6 @@ function QuestMachine.pick(list, priority)
     return best
 end
 
-local function findAnyIn(text, list)
-    local lower = string.lower(text)
-    for _, pat in ipairs(list) do
-        if pat ~= "" and string.find(lower, string.lower(pat), 1, true) then return pat end
-    end
-    return nil
-end
 
 ------------------------------------------------------------------------------------------------
 -- Config persistente
@@ -399,6 +506,11 @@ local function loadProfile(name)
     if not isfile(path) then return false, "perfil nao existe" end
     local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
     if not ok or type(data) ~= "table" then return false, "arquivo invalido" end
+    if data.Version == 4 then -- v4 -> v5: mantem remotes e ajustes; so troca o voo para "em cima do mob"
+        if type(data.Farm) == "table" then data.Farm.FlyHeight, data.Farm.FlyDistance = nil, nil end
+        if type(data.Safety) == "table" then data.Safety.RemoteBudgetPerSec = nil end
+        data.Version = DEFAULT_CONFIG.Version
+    end
     if data.Version ~= DEFAULT_CONFIG.Version then return false, "perfil de outra versao" end
     resetInPlace(CONFIG, DEFAULT_CONFIG)
     deepMerge(CONFIG, data)
@@ -1024,6 +1136,10 @@ local Fly = {
     arrived = false,
     hover = nil,      -- BodyVelocity que anula a gravidade
     savedCollide = {},
+    height = nil,     -- altura atual sobre o mob (adaptativa); nil = CONFIG.Farm.FlyHeight
+    lastSet = nil,    -- ultima posicao que escrevemos (detecta o servidor puxando de volta)
+    rubber = {},      -- tempos das puxadas
+    speedFactor = 1,  -- cai 15% a cada 3 puxadas em 10 s
 }
 
 local function flyEnsureHover(root)
@@ -1046,13 +1162,13 @@ local function flyRestoreCollisions()
 end
 
 local function flyStop()
-    Fly.active, Fly.goal, Fly.follow, Fly.arrived = false, nil, nil, false
+    Fly.active, Fly.goal, Fly.follow, Fly.arrived, Fly.lastSet = false, nil, nil, false, nil
     if Fly.hover then Fly.hover:Destroy(); Fly.hover = nil end
     flyRestoreCollisions()
 end
 
 local function flyNewSpeed()
-    local s = CONFIG.Farm.FlySpeed
+    local s = CONFIG.Farm.FlySpeed * Fly.speedFactor
     Fly.speed = gaussian(s, s * 0.08, s * 0.8, s * 1.15)
 end
 
@@ -1084,7 +1200,8 @@ local function flyStep(dt)
             Fly.offsetDir = CFrame.Angles(0, math.rad(rng:NextNumber(-12, 12)), 0):VectorToWorldSpace(Fly.offsetDir)
             Fly.nextJitter = os.clock() + rng:NextNumber(2, 4)
         end
-        goal = r.Position + Fly.offsetDir * CONFIG.Farm.FlyDistance + Vector3.new(0, CONFIG.Farm.FlyHeight, 0)
+        local h = Fly.height or CONFIG.Farm.FlyHeight
+        goal = r.Position + Fly.offsetDir * CONFIG.Farm.FlyDistance + Vector3.new(0, h, 0)
         lookAt = r.Position
     else
         goal = Fly.goal
@@ -1098,12 +1215,28 @@ local function flyStep(dt)
         end
     end
     local pos = root.Position
+    -- Servidor puxou o personagem de volta (anti-teleporte): desacelera o voo.
+    if Fly.lastSet and (pos - Fly.lastSet).Magnitude > 8 then
+        local now = os.clock()
+        table.insert(Fly.rubber, now)
+        while Fly.rubber[1] and now - Fly.rubber[1] > 10 do table.remove(Fly.rubber, 1) end
+        if #Fly.rubber >= 3 and Fly.speedFactor > 0.5 then
+            Fly.speedFactor = math.max(0.5, Fly.speedFactor * 0.85)
+            table.clear(Fly.rubber)
+            flyNewSpeed()
+            notify(("O jogo puxou o personagem de volta; voo reduzido para %d%%."):format(math.floor(Fly.speedFactor * 100)))
+        end
+    end
     local delta = goal - pos
     local dist = delta.Magnitude
     local stepLen = Fly.speed * math.min(dt, 0.1)
     local newPos = (dist <= stepLen) and goal or (pos + delta.Unit * stepLen)
     local face
-    if lookAt then
+    local above = lookAt and (newPos.Y - lookAt.Y) > 2
+    if above and CONFIG.Farm.LookDown and dist <= stepLen + 0.5 then
+        -- olha para o mob de cima; mira um pouco alem dele para nunca ficar exatamente na vertical
+        face = lookAt - Fly.offsetDir * 1.5
+    elseif lookAt then
         face = Vector3.new(lookAt.X, newPos.Y, lookAt.Z)
     else
         face = newPos + Vector3.new(delta.X, 0, delta.Z)
@@ -1111,18 +1244,24 @@ local function flyStep(dt)
     if (face - newPos).Magnitude < 0.05 then face = newPos + root.CFrame.LookVector end
     root.CFrame = CFrame.lookAt(newPos, face)
     root.AssemblyLinearVelocity = Vector3.zero
+    Fly.lastSet = newPos
     Fly.arrived = dist <= stepLen + 0.5
     if hum:GetState() == Enum.HumanoidStateType.Freefall then
         hum:ChangeState(Enum.HumanoidStateType.Running) -- evita animacao de queda
     end
 end
 
+-- Farm ligado e vida abaixo do limite: interrompe viagens para ir descansar.
+local function farmLowHealth(hum)
+    return State.farming and hum ~= nil and healthPercent(hum) < CONFIG.Safety.LowHealthPercent
+end
+
 local function flyTo(pos, within, alive)
     flySetGoal(pos)
     local t0 = os.clock()
     while alive() and Fly.active do
-        local _, _, root = getCharacter()
-        if not root then return false end
+        local _, hum, root = getCharacter()
+        if not root or farmLowHealth(hum) then return false end
         if (root.Position - pos).Magnitude <= within or Fly.arrived then return true end
         if os.clock() - t0 > 30 then return false end
         task.wait(0.05)
@@ -1157,12 +1296,21 @@ local function standPoint(myPos, targetPos)
     return targetPos + rotated * (CONFIG.Farm.StandOffset + rng:NextNumber(-1, 1))
 end
 
+-- Alcance para comecar a bater. Voando, a posicao de ataque fica a 'altura' do mob, entao o alcance cresce junto.
+local function attackRange()
+    local f = CONFIG.Farm
+    if f.MoveMode ~= "Fly" then return f.AttackRange end
+    local h = Fly.height or f.FlyHeight
+    return math.max(f.AttackRange, math.sqrt(h * h + f.FlyDistance * f.FlyDistance) + 2)
+end
+
 local function approachMob(hum, root, mobRoot)
     if CONFIG.Farm.MoveMode == "Fly" then
         flySetFollow(mobRoot, root.Position)
         local t0 = os.clock()
         while farmAlive() and Fly.active and mobRoot.Parent do
-            if (mobRoot.Position - root.Position).Magnitude <= CONFIG.Farm.AttackRange then return true end
+            if farmLowHealth(hum) then return false end
+            if (mobRoot.Position - root.Position).Magnitude <= attackRange() then return true end
             if os.clock() - t0 > 20 then return false end
             task.wait(0.05)
         end
@@ -1588,32 +1736,38 @@ local function liveMobNames()
     return list
 end
 
--- Le a quest ativa na GUI: texto com "a/b" e o nome de um mob conhecido (ou verbo de matar).
+-- Le TODAS as quests ativas na GUI: textos com "a/b" e o nome de um mob conhecido (ou verbo de matar).
 local function readQuestProgress()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then return nil end
+    if not pg then return {} end
     local mobs = liveMobNames()
+    for n in pairs(State.mobMemory or {}) do if not table.find(mobs, n) then table.insert(mobs, n) end end
     for _, n in ipairs(BOSS_NAMES) do table.insert(mobs, n) end
+    local list, seen = {}, {}
     for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Text ~= "" and isOnScreen(d) then
+        if #list >= 6 then break end
+        if d:IsA("TextLabel") and d.Text ~= "" and isOnScreen(d) and not seen[d] then
             local a, b = parseProgress(d.Text)
             if a then
                 -- o nome do mob pode estar no mesmo texto ou num irmao (titulo da quest)
                 local context = d.Text
                 if d.Parent then
                     for _, sib in ipairs(d.Parent:GetChildren()) do
-                        if sib ~= d and sib:IsA("TextLabel") then context = context .. " " .. sib.Text end
+                        if sib ~= d and sib:IsA("TextLabel") and not parseProgress(sib.Text) then
+                            context = context .. " " .. sib.Text
+                        end
                     end
                 end
                 local mob = findAnyIn(context, mobs)
-                local plural = mob == nil and findAnyIn(context, { "defeat", "kill", "slay", "derrot", "mate" })
+                local plural = mob == nil and findAnyIn(context, KILL_VERBS)
                 if mob or plural then
-                    return { cur = a, max = b, mob = mob, text = context }
+                    seen[d] = true
+                    table.insert(list, { cur = a, max = b, mob = mob, text = context })
                 end
             end
         end
     end
-    return nil
+    return list
 end
 
 local function findQuestPrompt(myPos)
@@ -1655,6 +1809,7 @@ local function pressNewButton(words, before)
     end
     local btn = findGameButton(words, false, fresh)
     if btn then
+        before[btn] = true -- nao aperta o mesmo botao duas vezes na mesma abertura
         task.wait(rng:NextNumber(0.35, 0.8))
         activateButton(btn)
         return buttonText(btn)
@@ -1662,6 +1817,54 @@ local function pressNewButton(words, before)
     return nil
 end
 
+-- Texto em volta de um botao de aceitar (titulo, pedido, recompensa da oferta).
+local function offerContext(btn)
+    local parts = {}
+    local container = btn.Parent
+    for _ = 1, 2 do
+        if not container or container:IsA("ScreenGui") or container:IsA("PlayerGui") then break end
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Text ~= "" and isOnScreen(d) then table.insert(parts, d.Text) end
+        end
+        if #parts > 0 then break end
+        container = container.Parent
+    end
+    return table.concat(parts, " ")
+end
+
+-- Distancia ate onde um tipo de mob foi visto (para o criterio "mais perto").
+local function mobDistance(name)
+    local _, _, root = getCharacter()
+    local mem = State.mobMemory and State.mobMemory[name]
+    if not root or not mem then return nil end
+    return (mem.pos - root.Position).Magnitude
+end
+
+-- Escolhe e aperta a melhor oferta entre os botoes de aceitar novos. Retorna texto do botao ou nil.
+local function acceptBestOffer(before, used)
+    local fresh = {}
+    for _, b in ipairs(visibleButtons()) do
+        if not before[b] and not used[b] and findAnyIn(buttonText(b), ACCEPT_WORDS) then table.insert(fresh, b) end
+    end
+    if #fresh == 0 then return nil end
+    local mobs = liveMobNames()
+    for n in pairs(State.mobMemory or {}) do if not table.find(mobs, n) then table.insert(mobs, n) end end
+    local offers = {}
+    for _, b in ipairs(fresh) do
+        local o = QuestMachine.parseOffer(offerContext(b) .. " " .. buttonText(b), mobs) or { text = buttonText(b) }
+        o.button = b
+        table.insert(offers, o)
+    end
+    local best = QuestMachine.rankOffers(offers, CONFIG.Quest.Choose, mobDistance)[1]
+    used[best.button] = true
+    task.wait(rng:NextNumber(0.35, 0.8))
+    activateButton(best.button)
+    State.lastOffer = ("%s%s%s"):format(best.mob or "?", best.kills and (" x" .. best.kills) or "",
+        best.xp and (" " .. best.xp .. " XP") or "")
+    return "Accept (" .. State.lastOffer .. ")"
+end
+
+-- Uma visita ao quadro: entrega tudo que esta completo e aceita as melhores quests ate MaxActive.
 local function visitQuestBoard(mode, alive)
     local _, _, root = getCharacter()
     if not root then return false end
@@ -1680,25 +1883,50 @@ local function visitQuestBoard(mode, alive)
         warnOnce("noboardprompt", "Cheguei no quadro mas nao ha ProximityPrompt. Grave QuestAccept no spy.")
         return false
     end
-    local before = {}
-    for _, b in ipairs(visibleButtons()) do before[b] = true end
-    task.wait(rng:NextNumber(0.3, 0.7))
-    triggerPrompt(prompt)
-    task.wait(rng:NextNumber(0.9, 1.5))
-    local pressed = {}
-    for _ = 1, 4 do
+    local active = #(State.questList or {})
+    local claimable = 0
+    for _, q in ipairs(State.questList or {}) do if q.cur >= q.max then claimable += 1 end end
+    local maxActive = math.clamp(CONFIG.Quest.MaxActive, 1, 3)
+    local pressed, used, accepted = {}, {}, 0
+    for _ = 1, 4 do -- reabre o quadro se ele fechar depois de um clique
         if not alive() then break end
-        local t = pressNewButton(TURNIN_WORDS, before) or pressNewButton(ACCEPT_WORDS, before)
-            or pressNewButton(PASS_WORDS, before)
-        if not t then break end
-        table.insert(pressed, t)
-        task.wait(rng:NextNumber(0.7, 1.2))
+        local before = {}
+        for _, b in ipairs(visibleButtons()) do before[b] = true end
+        task.wait(rng:NextNumber(0.3, 0.7))
+        triggerPrompt(prompt)
+        task.wait(rng:NextNumber(0.9, 1.5))
+        local progressed = false
+        for _ = 1, 6 do
+            if not alive() then break end
+            local t = pressNewButton(TURNIN_WORDS, before)
+            if t then
+                active = math.max(active - 1, 0)
+                claimable = math.max(claimable - 1, 0)
+            elseif active < maxActive then
+                t = acceptBestOffer(before, used)
+                if t then active += 1; accepted += 1 end
+            end
+            t = t or pressNewButton(PASS_WORDS, before)
+            if not t then break end
+            progressed = true
+            table.insert(pressed, t)
+            task.wait(rng:NextNumber(0.7, 1.2))
+        end
+        if not progressed or (active >= maxActive and claimable == 0) then break end
+    end
+    if #pressed == 0 and active > 0 and claimable == 0 then
+        -- ja temos quest e o quadro nao ofereceu mais nenhuma: esta cheio por agora
+        State.boardFull, State.boardFullAt = true, os.clock()
+        return true
     end
     if #pressed == 0 then
         notify("Quadro aberto, mas nenhum botao de aceitar/entregar reconhecido. Grave QuestAccept no spy.")
         return false
     end
     notify("Quest: apertei " .. table.concat(pressed, " | "))
+    -- nao conseguiu chegar no maximo: o quadro nao tem mais quests agora
+    State.boardFull = active < maxActive
+    if State.boardFull then State.boardFullAt = os.clock() end
     State.questAccepted = true
     State.killsSinceQuest = 0
     return true
@@ -1737,42 +1965,132 @@ end
 ------------------------------------------------------------------------------------------------
 -- Loop principal do farm
 ------------------------------------------------------------------------------------------------
+-- Velocidade de ataque -------------------------------------------------------------------------
+-- Calibracao (modo Auto): bate ~3 s em cada intervalo de AttackTune.STEPS, mede o dano por segundo
+-- e fica com o intervalo mais lento que ja da o dano maximo que o servidor aceita.
+local function calibStart()
+    State.calib = { step = 1, samples = {}, dmg = 0, time = 0 }
+    State.calibText = "medindo..."
+end
+
+local function attackInterval()
+    local f = CONFIG.Farm
+    if f.AttackSpeed == "Auto" then
+        if not f.CalibratedInterval and not State.calib then calibStart() end
+        if State.calib then
+            local iv = AttackTune.STEPS[State.calib.step]
+            return gaussian(iv, iv * 0.04, iv * 0.92, iv * 1.08)
+        end
+        local m = f.CalibratedInterval
+        return gaussian(m, m * 0.1, m * 0.85, m * 1.35)
+    elseif f.AttackSpeed == "Fast" then
+        return humanDelay(f.FastDelay)
+    end
+    return humanDelay(f.AttackDelay)
+end
+
+-- dmg = vida que o alvo perdeu desde o ultimo golpe; dt = tempo desde o ultimo golpe (em alcance).
+local function calibFeed(dmg, dt)
+    local c = State.calib
+    if not c or CONFIG.Farm.AttackSpeed ~= "Auto" then State.calib = nil; return end
+    if dt > 1.5 then return end -- pausa/troca de alvo: nao conta
+    c.dmg += dmg
+    c.time += dt
+    if c.time < AttackTune.STAGE_TIME then return end
+    local iv = AttackTune.STEPS[c.step]
+    table.insert(c.samples, { interval = iv, dps = c.dmg / c.time })
+    State.calibText = ("%.2fs -> %.1f dano/s"):format(iv, c.dmg / c.time)
+    c.dmg, c.time = 0, 0
+    if AttackTune.done(c.samples) then
+        local pick = AttackTune.choose(c.samples)
+        State.calib = nil
+        if pick then
+            CONFIG.Farm.CalibratedInterval = pick
+            markDirty()
+            State.calibText = ("%.2f s entre golpes"):format(pick)
+            notify(("Velocidade de ataque medida: %.2f s entre golpes (%.1f golpes/s)."):format(pick, 1 / pick))
+        else
+            State.calibText = "sem dano medido; usando o normal"
+            CONFIG.Farm.CalibratedInterval = DEFAULT_CONFIG.Farm.AttackDelay.mean
+        end
+    else
+        c.step += 1
+    end
+end
+
+-- Altura sobre o mob ------------------------------------------------------------------------------
+State.heightFor = {} -- [nomeBase] = altura que funcionou (lembrada durante a sessao)
+local function heightFor(base)
+    local f = CONFIG.Farm
+    return math.clamp(State.heightFor[base] or f.FlyHeight, f.FlyHeightMin, math.max(f.FlyHeightMin, f.FlyHeightMax))
+end
+
 local function fightTarget(model, mobHum, mobRoot, maxDist)
     State.status = "Indo ate " .. model.Name
+    local f = CONFIG.Farm
+    local base = baseName(model.Name)
     local t0 = os.clock()
     local damaged = false            -- tiramos vida deste mob?
     local lastHealth = mobHum.Health
     local methodStart, currentMethod = nil, nil
     local hitSinceMethod = false     -- tiramos vida desde que o metodo atual comecou?
+    local lastSwing = nil            -- hora do ultimo golpe (para a calibracao)
+    local _, myHum0 = getCharacter()
+    local myLast = myHum0 and myHum0.Health or 0
+    local lastHurtAdapt, lastLowerAdapt = 0, os.clock()
+    local hurtHere = false           -- levou dano nesta luta: nao desce mais (evita subir/descer sem fim)
+    Fly.height = heightFor(base)
     while farmAlive() do
         local char, hum, root = getCharacter()
         if not char then return end
-        if mobHum.Health < lastHealth - 0.01 then damaged, hitSinceMethod = true, true end
+        local lost = lastHealth - mobHum.Health
+        if lost > 0.01 then damaged, hitSinceMethod = true, true; lastLowerAdapt = os.clock() end
         lastHealth = mobHum.Health
+        -- levamos dano parado em cima do mob: sobe (no maximo a cada 1,5 s)
+        local inFlyAttack = f.MoveMode == "Fly" and (mobRoot.Position - root.Position).Magnitude <= attackRange()
+        if hum.Health < myLast - 0.01 and inFlyAttack and f.AdaptiveHeight and os.clock() - lastHurtAdapt > 1.5 then
+            lastHurtAdapt = os.clock()
+            hurtHere = true
+            Fly.height = QuestMachine.adaptHeight(Fly.height, "hurt", f.FlyHeightMin, f.FlyHeightMax)
+            State.heightFor[base] = Fly.height
+        end
+        myLast = hum.Health
         if mobHum.Health <= 0 or not model.Parent or not mobRoot.Parent then
             if damaged then -- so conta abate se o mob perdeu vida enquanto lutavamos
                 State.kills += 1
                 State.killsSinceQuest += 1
+                if f.MoveMode == "Fly" then State.heightFor[base] = Fly.height end
             end
             return
         end
-        if os.clock() - t0 > CONFIG.Farm.TargetTimeout then return end
+        if os.clock() - t0 > f.TargetTimeout then return end
         if healthPercent(hum) < CONFIG.Safety.LowHealthPercent then return end
         local dist = (mobRoot.Position - root.Position).Magnitude
-        if dist > (maxDist or CONFIG.Farm.MaxTargetDistance) + 20 then return end
-        if dist > CONFIG.Farm.AttackRange then
+        if dist > (maxDist or f.MaxTargetDistance) + 20 then return end
+        if dist > attackRange() then
+            lastSwing = nil
             if not approachMob(hum, root, mobRoot) then return end
         else
-            if CONFIG.Farm.MoveMode == "Fly" then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
+            if f.MoveMode == "Fly" then flySetFollow(mobRoot, root.Position) else faceTarget(root, mobRoot.Position) end
             autoLearnAttack()
-            State.status = "Atacando " .. baseName(model.Name)
+            State.status = "Atacando " .. base
+            -- so mede quando o metodo atual ja tirou vida (metodo quebrado daria dano 0 em tudo)
+            if lastSwing and damaged then calibFeed(math.max(lost, 0), os.clock() - lastSwing) end
+            lastSwing = os.clock()
             local method = attackOnce(char, model)
             if method ~= currentMethod then currentMethod, methodStart, hitSinceMethod = method, os.clock(), false end
-            -- Batendo ha NoDamageTimeout s sem tirar vida: este metodo nao funciona neste jogo.
             if hitSinceMethod then
                 methodStart = os.clock() -- funcionou: reinicia a janela
                 hitSinceMethod = false
-            elseif os.clock() - methodStart > CONFIG.Farm.NoDamageTimeout then
+            elseif f.MoveMode == "Fly" and f.AdaptiveHeight and Fly.height > f.FlyHeightMin and not hurtHere
+                and os.clock() - lastLowerAdapt > 2 then
+                -- sem dano: primeiro tenta mais baixo (golpe pode nao alcancar de cima) antes de culpar o metodo
+                lastLowerAdapt = os.clock()
+                methodStart = os.clock()
+                Fly.height = QuestMachine.adaptHeight(Fly.height, "nodamage", f.FlyHeightMin, f.FlyHeightMax)
+                State.status = ("Sem dano; descendo para %.1f st"):format(Fly.height)
+            elseif os.clock() - methodStart > f.NoDamageTimeout then
+                -- Batendo ha NoDamageTimeout s sem tirar vida (ja na altura minima): este metodo nao funciona.
                 State.attackFailed[method] = true
                 if method == "Remote" and State.autoLearned then
                     CONFIG.Bindings.Attack = nil
@@ -1781,26 +2099,50 @@ local function fightTarget(model, mobHum, mobRoot, maxDist)
                 end
                 notify("Ataque por " .. method .. " nao tirou vida; trocando de metodo.")
                 currentMethod = nil
+                Fly.height = heightFor(base)
             end
             useSkills(model)
-            if not waitWhile(humanDelay(CONFIG.Farm.AttackDelay), farmAlive) then return end
+            if not waitWhile(attackInterval(), farmAlive) then return end
         end
     end
 end
 
 -- Varre os mobs uma vez: mais proximo de cada tipo, alvo geral e memoria de onde cada tipo apareceu.
 State.mobMemory = {} -- [nomeBase] = { pos = Vector3, t = os.clock() }
-local function scanMobs(myPos, questMob)
+-- Posicoes dos outros jogadores (para pular mob que alguem ja esta batendo).
+local function otherPlayerPositions()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local r = plr.Character:FindFirstChild("HumanoidRootPart")
+            if r then table.insert(list, r.Position) end
+        end
+    end
+    return list
+end
+
+local function contested(pos, others)
+    local r = CONFIG.Farm.ContestRadius
+    for _, p in ipairs(others) do
+        if (p - pos).Magnitude <= r then return true end
+    end
+    return false
+end
+
+local function scanMobs(myPos, questMobs)
     local general, quest = {}, {}
     local questMax = CONFIG.Farm.QuestSearchDistance
+    local others = CONFIG.Farm.SkipContested and otherPlayerPositions() or {}
     for hum in pairs(humanoidSet) do
         local model, h, root = asMob(hum, false)
-        if model then
+        if model and not (#others > 0 and contested(root.Position, others)) then
             local d = (root.Position - myPos).Magnitude
             local base = baseName(model.Name)
             State.mobMemory[base] = { pos = root.Position, t = os.clock() }
             local entry = { model = model, hum = h, root = root, d = d, hp = h.Health }
-            if questMob and d <= questMax and nameMatches(model.Name, { questMob }) then table.insert(quest, entry) end
+            if questMobs and #questMobs > 0 and d <= questMax and nameMatches(model.Name, questMobs) then
+                table.insert(quest, entry)
+            end
             local manual = CONFIG.Farm.TargetNames
             if d <= CONFIG.Farm.MaxTargetDistance and (#manual == 0 or nameMatches(model.Name, manual)) then
                 table.insert(general, entry)
@@ -1844,7 +2186,8 @@ end
 -- A espera entre visitas (BoardCooldown) so vale depois de uma visita que FALHOU;
 -- depois de uma visita que deu certo, a proxima acao de quest pode vir logo.
 local function afterBoardVisit(ok)
-    State.nextBoardVisit = os.clock() + (ok and 2 or CONFIG.Quest.BoardCooldown)
+    -- visita interrompida porque o farm foi parado nao conta como falha
+    State.nextBoardVisit = os.clock() + ((ok or not State.farming) and 2 or CONFIG.Quest.BoardCooldown)
     State.nextQuestCheck = 0
 end
 
@@ -1874,10 +2217,16 @@ local function doTurnIn(alive)
     else
         ok = questTurnIn(alive)
     end
-    State.questAccepted = false
+    local before = State.questList or {}
+    local done = 0
+    for _, q in ipairs(before) do if q.cur >= q.max then done += 1 end end
     State.killsSinceQuest = 0
-    State.questProg = nil
-    if ok then State.questsDone = (State.questsDone or 0) + 1 end
+    State.questList = nil
+    if ok then
+        State.questsDone = (State.questsDone or 0) + math.max(done, 1)
+        State.boardFull = false -- entregou: o quadro pode ter quests novas
+    end
+    if Remotes.has("QuestTurnIn") or not CONFIG.Quest.AutoBoard then State.questAccepted = false end
     afterBoardVisit(ok)
     return ok
 end
@@ -1885,20 +2234,89 @@ end
 local function refreshQuestInfo()
     if os.clock() < State.nextQuestCheck then return end
     State.nextQuestCheck = os.clock() + 2
-    local prog = readQuestProgress()
+    local list = readQuestProgress()
     local k = CONFIG.Quest.KillsPerCycle
-    if not prog and k > 0 and State.questAccepted then
-        prog = { cur = State.killsSinceQuest, max = k, mob = State.questMob } -- contagem propria
+    if #list == 0 and k > 0 and State.questAccepted then
+        list = { { cur = State.killsSinceQuest, max = k, mob = State.questMob } } -- contagem propria
     end
-    State.questProg = prog
-    if prog then
+    State.questList = list
+    local mobs, texts = {}, {}
+    for _, q in ipairs(list) do
+        if q.mob and q.cur < q.max and not table.find(mobs, q.mob) then table.insert(mobs, q.mob) end
+        table.insert(texts, ("%s %d/%d"):format(q.mob or "?", q.cur, q.max))
+    end
+    State.questMobs = mobs
+    if #list > 0 then
         State.questAccepted = true
-        if prog.mob then State.questMob = prog.mob end
-        State.questText = ("%s %d/%d"):format(prog.mob or "?", prog.cur, prog.max)
+        State.questMob = mobs[1] or State.questMob
+        State.questText = table.concat(texts, "  |  ")
     else
         State.questText = nil
     end
+    -- boardFull expira em 5 min (o quadro pode ter renovado)
+    if State.boardFull and os.clock() - (State.boardFullAt or 0) > 300 then State.boardFull = false end
     State.questHint = questHintVisible()
+end
+
+-- Onde procurar o mob da quest: o tipo lembrado mais perto entre os que faltam.
+local function rememberedQuestMob(myPos, mobs)
+    local best, bestD
+    for _, m in ipairs(mobs) do
+        local mem = State.mobMemory[m]
+        if mem then
+            local d = (mem.pos - myPos).Magnitude
+            if d > 15 and (not bestD or d < bestD) then best, bestD = m, d end
+        end
+    end
+    return best
+end
+
+-- XP por hora a partir do rotulo "Xp. a / b" (visto no video do jogo).
+local function readXp()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" then
+            local a, b = string.match(d.Text, "^%s*[Ee]?[Xx][Pp]%.?:?%s*([%d,]+)%s*/%s*([%d,]+)")
+            if a then
+                a, b = tonumber((string.gsub(a, ",", ""))), tonumber((string.gsub(b, ",", "")))
+                if a and b and b > 0 then return { a = a, b = b } end
+            end
+        end
+    end
+    return nil
+end
+
+local function xpTick()
+    if os.clock() < (State.nextXpCheck or 0) then return end
+    State.nextXpCheck = os.clock() + 2
+    local cur = readXp()
+    if cur then
+        State.xpGained = (State.xpGained or 0) + QuestMachine.xpGain(State.xpLast, cur)
+        State.xpLast = cur
+    end
+end
+
+-- Mortes: muitas em pouco tempo = algo errado (mob forte, altura ruim) -> para o farm.
+State.deaths = {}
+local function onDeath()
+    local now = os.clock()
+    table.insert(State.deaths, now)
+    while State.deaths[1] and now - State.deaths[1] > 300 do table.remove(State.deaths, 1) end
+    if Fly.follow and Fly.follow.Parent then -- morreu lutando: sobe a altura deste tipo de mob
+        local m = Fly.follow:FindFirstAncestorOfClass("Model")
+        if m then
+            local base = baseName(m.Name)
+            State.heightFor[base] = math.min(CONFIG.Farm.FlyHeightMax, heightFor(base) + 3)
+        end
+    end
+    local max = CONFIG.Safety.MaxDeaths
+    if State.farming and max > 0 and #State.deaths >= max then
+        State.farming = false
+        flyStop()
+        State.status = "Parado: morreu demais"
+        notify(("Farm parado: %d mortes em 5 min. Confira a altura e o mob."):format(#State.deaths))
+    end
 end
 
 local function farmLoop()
@@ -1912,25 +2330,42 @@ local function farmLoop()
         if CONFIG.Move.AutoMount and State.mountedChar ~= char and Remotes.has("Mount") then
             if Remotes.fireWait("Mount", {}, 3, farmAlive) then State.mountedChar = char end
         end
+        local stopMin = CONFIG.Safety.StopAfterMin
+        if stopMin > 0 and State.farmStart and os.clock() - State.farmStart >= stopMin * 60 then
+            State.farming = false
+            flyStop()
+            State.status = ("Parado: %d min concluidos"):format(stopMin)
+            notify(State.status)
+            continue
+        end
+        if State.deathChar ~= char then -- conecta a morte de cada personagem novo
+            State.deathChar = char
+            connect(hum.Died, onDeath)
+        end
         ensureWeapon(char, hum)
         floorTick(farmAlive)
+        xpTick()
         if CONFIG.Quest.Enabled then refreshQuestInfo() end
 
-        local qm = CONFIG.Quest.Enabled and State.questMob or nil
-        local scan = scanMobs(root.Position, qm)
-        local mem = qm and State.mobMemory[qm]
+        local qms = CONFIG.Quest.Enabled and State.questMobs or nil
+        local scan = scanMobs(root.Position, qms)
+        local remembered = qms and rememberedQuestMob(root.Position, qms)
+        local qm = remembered
+        local mem = remembered and State.mobMemory[remembered]
         local action, why = QuestMachine.decide({
             lowHealth = healthPercent(hum) < CONFIG.Safety.LowHealthPercent,
             playerNear = otherPlayerNear(root.Position),
             breakDue = os.clock() >= State.nextBreakAt,
             questEnabled = CONFIG.Quest.Enabled,
-            progress = State.questProg,
-            questMob = qm,
+            quests = State.questList,
+            questMobs = qms,
+            maxActive = math.clamp(CONFIG.Quest.MaxActive, 1, 3),
+            boardFull = State.boardFull,
             hintNewQuest = State.questHint,
             hasQuest = State.questAccepted,
             boardReady = os.clock() >= State.nextBoardVisit,
             questMobVisible = scan.quest ~= nil,
-            questMobRemembered = mem ~= nil and (mem.pos - root.Position).Magnitude > 15,
+            questMobRemembered = mem ~= nil,
             anyMobVisible = scan.general ~= nil,
             farmOthers = CONFIG.Farm.FarmOthersWhenNoQuestMob,
         })
@@ -2560,7 +2995,7 @@ local function runHub()
     subtitle.Position = UDim2.fromOffset(46, 22)
     subtitle.Size = UDim2.new(0, 300, 0, 14)
     table.insert(updaters, function()
-        subtitle.Text = ("v4  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
+        subtitle.Text = ("v5  |  perfil: %s  |  %s"):format(CONFIG.Profile, State.farming and "farm LIGADO" or "farm parado")
     end)
 
     local function topButton(str, xOffset, color)
@@ -2978,6 +3413,17 @@ local function runHub()
     end
 
     ---------------- Acoes compartilhadas ----------------
+    -- Modo leve: desliga o render 3D e limita o FPS (menos CPU/bateria em sessoes longas).
+    local perfApplied = false
+    local function applyPerf()
+        local on = CONFIG.Perf.LowGraphics and State.running
+        pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+        if type(setfpscap) == "function" then
+            if on then pcall(setfpscap, CONFIG.Perf.FpsCap) elseif perfApplied then pcall(setfpscap, 60) end
+        end
+        perfApplied = on
+    end
+
     local function setFarming(on)
         State.farming = on
         if not on then
@@ -2989,6 +3435,7 @@ local function runHub()
         else
             State.manual = false
             State.sessionStart = State.sessionStart or os.clock()
+            State.farmStart = os.clock()
             scheduleBreak()
         end
     end
@@ -3055,8 +3502,11 @@ local function runHub()
         local c = card(pHome, "Quest")
         toggleP(c, "Fazer quests sozinho", "Pega no quadro, mata os mobs pedidos e entrega", "Quest.Enabled")
         info(c, function()
-            return ("Quest na tela: %s\nAlvo da quest: %s\nQuests entregues: %d"):format(
-                State.questText or "nenhuma lida", State.questMob or "-", State.questsDone or 0)
+            local n = #(State.questList or {})
+            return ("Quests ativas (%d/%d): %s\nAlvos: %s\nEntregues: %d%s"):format(
+                n, CONFIG.Quest.MaxActive, State.questText or "nenhuma lida",
+                (State.questMobs and #State.questMobs > 0) and table.concat(State.questMobs, ", ") or "-",
+                State.questsDone or 0, State.boardFull and "   (quadro sem mais quests agora)" or "")
         end)
     end
     do
@@ -3065,8 +3515,15 @@ local function runHub()
             local t = sessionTime()
             local perHour = t > 60 and State.kills / (t / 3600) or 0
             local lvl = readLevel()
-            return ("Tempo: %dm %02ds   Abates: %d (%.0f/h)\nNivel: %s   Ataque: %s"):format(
-                math.floor(t / 60), math.floor(t % 60), State.kills, perHour, lvl and tostring(lvl) or "?", State.attackUsed)
+            local xph = t > 60 and (State.xpGained or 0) / (t / 3600) or 0
+            local cal = rawget(CONFIG.Farm, "CalibratedInterval")
+            local fh = rawget(Fly, "height")
+            local heightTxt = type(fh) == "number" and ("%.1f st"):format(fh) or "-"
+            local speedTxt = State.calibText or (type(cal) == "number" and ("%.2f s"):format(cal)) or "-"
+            return ("Tempo: %dm %02ds   Abates: %d (%.0f/h)\nXP ganho: %d (%.0f/h)   Nivel: %s\nAtaque: %s   Altura: %s   Velocidade: %s"):format(
+                math.floor(t / 60), math.floor(t % 60), State.kills, perHour, State.xpGained or 0, xph,
+                lvl and tostring(lvl) or "?", State.attackUsed, heightTxt,
+                speedTxt)
         end)
     end
 
@@ -3079,6 +3536,8 @@ local function runHub()
         listInputP(c, "Nunca atacar", nil, "Farm.IgnoreNames", "ex.: Npc, Dummy")
         sliderP(c, "Distancia maxima", "Ate onde procura mob comum", "Farm.MaxTargetDistance", 20, 1000, 10, " st")
         sliderP(c, "Tempo maximo por alvo", "Desiste se nao matar", "Farm.TargetTimeout", 10, 120, 1, " s")
+        toggleP(c, "Pular mob de outro jogador", "Nao rouba mob que alguem esta batendo", "Farm.SkipContested")
+        sliderP(c, "Raio do mob disputado", nil, "Farm.ContestRadius", 5, 40, 1, " st")
         info(c, function() return "Pasta de inimigos: " .. Codec.pathString(CONFIG.Farm.EnemyFolder) end)
         button(c, "Limpar pasta de inimigos", function() CONFIG.Farm.EnemyFolder = nil; markDirty() end, "plain")
     end
@@ -3103,15 +3562,19 @@ local function runHub()
         local c = card(pQuest, "Quest automatica")
         toggleP(c, "Fazer quests sozinho", nil, "Quest.Enabled")
         toggleP(c, "Achar o quadro sozinho", "Prompt com 'quest' ou setas douradas", "Quest.AutoBoard")
+        sliderP(c, "Quests ao mesmo tempo", "Pega ate este numero por visita", "Quest.MaxActive", 1, 3, 1)
+        dropdownP(c, "Melhor quest", "Como escolher no quadro", "Quest.Choose", { "XpPerKill", "MostXp", "Fastest", "Nearest" },
+            { "Mais XP por abate", "Mais XP", "Menos abates", "Mob mais perto" })
         toggleP(c, "Bater em outros mobs", "Quando o mob da quest nao esta por perto", "Farm.FarmOthersWhenNoQuestMob")
         sliderP(c, "Busca do mob da quest", "Distancia maxima para ir atras", "Farm.QuestSearchDistance", 100, 5000, 50, " st")
         sliderP(c, "Espera entre visitas ao quadro", nil, "Quest.BoardCooldown", 5, 120, 1, " s")
         sliderP(c, "Abates por quest (reserva)", "So se a tela nao mostrar o progresso. 0 = desliga", "Quest.KillsPerCycle", 0, 100, 1)
         info(c, function()
-            return ("Lido na tela: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
-                bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
+            return ("Lido na tela: %s\nUltima escolhida: %s\nAceitar: %s | Entregar: %s"):format(State.questText or "nada",
+                State.lastOffer or "-", bindingLine("QuestAccept"), bindingLine("QuestTurnIn"))
         end)
         button(c, "Ir ao quadro agora", function() manualTask(function(alive) visitQuestBoard("accept", alive) end) end)
+        button(c, "Liberar quadro (tentar pegar mais)", function() State.boardFull = false end, "plain")
         button(c, "Gravar NPC de quest mais proximo", recordQuestNpc, "plain")
     end
 
@@ -3122,7 +3585,16 @@ local function runHub()
         dropdownP(c, "Modo de ataque", "Auto testa e troca sozinho", "Farm.AttackMode",
             { "Auto", "Button", "Action", "Tool", "Click" }, { "Auto", "Botao Attack", "Acao (CAS)", "Tool", "Clique" })
         toggleP(c, "Aprender remote sozinho", "Grava o remote do botao Attack na 1a luta", "Farm.AutoLearnAttack")
-        delaySlider(c, "Intervalo entre golpes", "Media; varia sozinho", CONFIG.Farm.AttackDelay, 0.12, 2, 0.01, " s")
+        dropdownP(c, "Velocidade de ataque", "Auto mede o maximo que o servidor aceita", "Farm.AttackSpeed",
+            { "Auto", "Fast", "Normal" }, { "Auto (medir)", "Rapido", "Normal" })
+        delaySlider(c, "Intervalo normal", "Modo Normal; varia sozinho", CONFIG.Farm.AttackDelay, 0.12, 2, 0.01, " s")
+        delaySlider(c, "Intervalo rapido", "Modo Rapido; varia sozinho", CONFIG.Farm.FastDelay, 0.05, 0.5, 0.01, " s")
+        info(c, function()
+            local iv = CONFIG.Farm.CalibratedInterval
+            return ("Medido: %s%s"):format(iv and ("%.2f s (%.1f golpes/s)"):format(iv, 1 / iv) or "ainda nao",
+                State.calib and ("   medindo passo %d/%d"):format(State.calib.step, #AttackTune.STEPS) or "")
+        end)
+        button(c, "Medir velocidade de novo", function() CONFIG.Farm.CalibratedInterval = nil; State.calib = nil; markDirty() end, "plain")
         sliderP(c, "Alcance de ataque", nil, "Farm.AttackRange", 3, 40, 1, " st")
         sliderP(c, "Trocar metodo sem dano apos", nil, "Farm.NoDamageTimeout", 3, 30, 1, " s")
         info(c, function()
@@ -3156,8 +3628,19 @@ local function runHub()
         local c = card(pMove, "Ir ate o mob")
         dropdownP(c, "Como ir", nil, "Farm.MoveMode", { "Fly", "Walk" }, { "Voar", "Andar" })
         sliderP(c, "Velocidade do voo", "Andar normal = 16", "Farm.FlySpeed", 16, 150, 1, " st/s")
-        sliderP(c, "Distancia do mob", nil, "Farm.FlyDistance", 1, 15, 0.5, " st")
-        sliderP(c, "Altura sobre o mob", nil, "Farm.FlyHeight", -5, 15, 0.5, " st")
+        sliderP(c, "Altura sobre o mob", "Fica em cima, fora do golpe dele", "Farm.FlyHeight", 0, 20, 0.5, " st")
+        sliderP(c, "Distancia de lado", "0 = bem em cima", "Farm.FlyDistance", 0, 15, 0.5, " st")
+        toggleP(c, "Altura automatica", "Sem dano desce; levando dano sobe", "Farm.AdaptiveHeight")
+        sliderP(c, "Altura minima", nil, "Farm.FlyHeightMin", 0, 10, 0.5, " st")
+        sliderP(c, "Altura maxima", nil, "Farm.FlyHeightMax", 5, 25, 0.5, " st")
+        toggleP(c, "Olhar para baixo", "Mira o golpe no mob la embaixo", "Farm.LookDown")
+        info(c, function()
+            local parts = {}
+            for k, v in pairs(State.heightFor) do table.insert(parts, ("%s %.1f"):format(k, v)) end
+            table.sort(parts)
+            return "Altura aprendida: " .. (#parts > 0 and table.concat(parts, ", ") or "-")
+        end)
+        button(c, "Esquecer alturas aprendidas", function() table.clear(State.heightFor) end, "plain")
     end
     do
         local c = card(pMove, "Velocidade e montaria")
@@ -3394,6 +3877,15 @@ local function runHub()
         end, 10, 100, 1, "%")
         sliderP(c, "Pausar se jogador chegar a", "0 = desligado", "Safety.PlayerNearPause", 0, 300, 5, " st")
         sliderP(c, "Limite de remotes por segundo", nil, "Safety.RemoteBudgetPerSec", 1, 20, 1)
+        sliderP(c, "Parar o farm depois de", "0 = nunca", "Safety.StopAfterMin", 0, 600, 5, " min")
+        sliderP(c, "Parar se morrer (em 5 min)", "0 = nunca", "Safety.MaxDeaths", 0, 10, 1, "x")
+    end
+    do
+        local c = card(pCfg, "Desempenho")
+        toggle(c, "Modo leve", "Desliga o 3D e limita o FPS (farm continua)", function() return CONFIG.Perf.LowGraphics end,
+            function(v) CONFIG.Perf.LowGraphics = v; applyPerf() end)
+        slider(c, "Limite de FPS no modo leve", "Precisa de setfpscap no executor", function() return CONFIG.Perf.FpsCap end,
+            function(v) CONFIG.Perf.FpsCap = v; if CONFIG.Perf.LowGraphics then applyPerf() end end, 5, 60, 1)
     end
     do
         local c = card(pCfg, "Interface")
@@ -3435,6 +3927,7 @@ local function runHub()
         Learn.enabled = false
         stopTween()
         flyStop()
+        if perfApplied or CONFIG.Perf.LowGraphics then applyPerf() end -- State.running=false -> religa o 3D
         if configDirty then saveConfig() end
         if Learn.hooked and Learn.oldNamecall and type(hookmetamethod) == "function" then
             -- O hook fica inerte (Learn.enabled=false) mesmo se a restauracao falhar.
@@ -3539,7 +4032,8 @@ local function runHub()
         Unload = unload, Config = CONFIG, State = State, Learn = Learn,
         -- usados pelos testes de simulacao (fora do jogo)
         _test = { registry = registry, window = window, bubble = bubble, setMinimized = setMinimized, uiTick = uiTick,
-            panic = panic, setFarming = setFarming, QuestMachine = QuestMachine, tabs = tabs, tabButtons = tabButtons,
+            panic = panic, setFarming = setFarming, QuestMachine = QuestMachine, AttackTune = AttackTune, Fly = Fly,
+            tabs = tabs, tabButtons = tabButtons,
             minBtn = minBtn },
     }
 
@@ -3547,7 +4041,8 @@ local function runHub()
         warn(("[Ascendia Hub] PlaceId %d nao esta em PlaceIds. Confira se esta no jogo certo."):format(game.PlaceId))
     end
 
-    notify("Ascendia Hub v4 carregado. Aperte INICIAR FARM.")
+    if CONFIG.Perf.LowGraphics then applyPerf() end
+    notify("Ascendia Hub v5 carregado. Aperte INICIAR FARM.")
     task.spawn(farmLoop)
 end
 

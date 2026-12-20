@@ -64,7 +64,7 @@ prompt.MaxActivationDistance = 10
 prompt.Parent = boardPart
 board.Parent = workspace
 
--- HUD: botao Attack, dica e rotulo da quest
+-- HUD: botao Attack, dica, XP e rastreador de quests
 local hud = Instance.new("ScreenGui")
 hud.Name = "HUD"
 hud.Parent = playerGui
@@ -75,15 +75,34 @@ attackBtn.Parent = hud
 local sheathe = Instance.new("TextButton")
 sheathe.Text = "Sheathe"
 sheathe.Parent = hud
-local xp = Instance.new("TextLabel")
-xp.Text = "Xp. 273 / 546"
-xp.Parent = hud
+local xpLabel = Instance.new("TextLabel")
+xpLabel.Parent = hud
 local hint = Instance.new("TextLabel")
 hint.Text = "Follow the gold arrows to the quest board for your next quest"
 hint.Parent = hud
-local questLabel = Instance.new("TextLabel")
-questLabel.Visible = false
-questLabel.Parent = hud
+local tracker = Instance.new("Frame")
+tracker.Name = "QuestTracker"
+tracker.Parent = hud
+
+WORLD.xp, WORLD.xpMax, WORLD.xpTotal = 273, 546, 0
+local function addXp(n)
+    WORLD.xpTotal += n
+    WORLD.xp += n
+    while WORLD.xp >= WORLD.xpMax do WORLD.xp -= WORLD.xpMax end -- sobe de nivel (mesmo maximo, simplificado)
+    xpLabel.Text = ("Xp. %d / %d"):format(WORLD.xp, WORLD.xpMax)
+end
+addXp(0)
+
+-- Quadro: 4 ofertas, no maximo 3 ativas (regra informada pelo usuario). XP/abate: Wolf 150 > A 40 > B 25 > D 20.
+WORLD.MAX_ACTIVE = 3
+WORLD.offers = {
+    { id = "A", title = "Slime Hunt", mob = "Slime", plural = "Slimes", max = 3, xp = 120 },
+    { id = "B", title = "Slime Purge", mob = "Slime", plural = "Slimes", max = 8, xp = 200 },
+    { id = "C", title = "Wolf Trouble", mob = "Direwolf", plural = "Direwolfs", max = 2, xp = 300 },
+    { id = "D", title = "Slime Chores", mob = "Slime", plural = "Slimes", max = 5, xp = 100 },
+}
+WORLD.active = {}      -- lista de { offer, cur }
+WORLD.acceptLog = {}   -- ids na ordem em que foram aceitos
 
 local questUI = Instance.new("ScreenGui")
 questUI.Name = "QuestUI"
@@ -91,22 +110,51 @@ questUI.Parent = playerGui
 local qFrame = Instance.new("Frame")
 qFrame.Visible = false
 qFrame.Parent = questUI
-local acceptBtn = Instance.new("TextButton")
-acceptBtn.Text = "Accept"
-acceptBtn.Parent = qFrame
 local claimBtn = Instance.new("TextButton")
 claimBtn.Text = "Claim Reward"
 claimBtn.Parent = qFrame
 
+local function isActive(offer)
+    for _, a in ipairs(WORLD.active) do if a.offer == offer then return true end end
+    return false
+end
+
+local trackerLabels = {}
 local function refreshQuestLabel()
-    if WORLD.quest then
-        questLabel.Text = ("Defeat Slimes %d/%d"):format(WORLD.quest.cur, WORLD.quest.max)
-        questLabel.Visible = true
-        hint.Visible = false
-    else
-        questLabel.Visible = false
-        hint.Visible = true
+    for _, l in ipairs(trackerLabels) do l:Destroy() end
+    table.clear(trackerLabels)
+    for _, a in ipairs(WORLD.active) do
+        local l = Instance.new("TextLabel")
+        l.Text = ("Defeat %s %d/%d"):format(a.offer.plural, a.cur, a.offer.max)
+        l.Parent = tracker
+        table.insert(trackerLabels, l)
     end
+    hint.Visible = #WORLD.active == 0
+    WORLD.quest = WORLD.active[1] and { cur = WORLD.active[1].cur, max = WORLD.active[1].offer.max } or nil
+end
+
+for _, offer in ipairs(WORLD.offers) do
+    local f = Instance.new("Frame")
+    f.Name = "Offer" .. offer.id
+    f.Parent = qFrame
+    local t = Instance.new("TextLabel"); t.Text = offer.title; t.Parent = f
+    local d = Instance.new("TextLabel"); d.Text = ("Defeat %d %s"):format(offer.max, offer.plural); d.Parent = f
+    local r = Instance.new("TextLabel"); r.Text = ("Reward: %d XP"):format(offer.xp); r.Parent = f
+    local b = Instance.new("TextButton"); b.Text = "Accept"; b.Parent = f
+    offer.frame = f
+    b.Activated:Connect(function()
+        if not qFrame.Visible or isActive(offer) then return end
+        if #WORLD.active >= WORLD.MAX_ACTIVE then SIM.acceptRefused = (SIM.acceptRefused or 0) + 1 return end
+        table.insert(WORLD.active, { offer = offer, cur = 0 })
+        table.insert(WORLD.acceptLog, offer.id)
+        f.Visible = false
+        refreshQuestLabel()
+    end)
+end
+
+local function claimable()
+    for i, a in ipairs(WORLD.active) do if a.cur >= a.offer.max then return i end end
+    return nil
 end
 
 SIM.onPrompt = function(p)
@@ -115,29 +163,53 @@ SIM.onPrompt = function(p)
         SIM.promptTooFar = (SIM.promptTooFar or 0) + 1
         return
     end
+    SIM.promptsOpened = (SIM.promptsOpened or 0) + 1
     qFrame.Visible = true
-    acceptBtn.Visible = WORLD.quest == nil
-    claimBtn.Visible = WORLD.quest ~= nil and WORLD.quest.cur >= WORLD.quest.max
+    for _, offer in ipairs(WORLD.offers) do offer.frame.Visible = not isActive(offer) end
+    claimBtn.Visible = claimable() ~= nil
 end
-acceptBtn.Activated:Connect(function()
-    if WORLD.quest == nil then WORLD.quest = { cur = 0, max = 3 } end
-    qFrame.Visible = false
-    refreshQuestLabel()
-end)
+-- Claim entrega UMA quest completa e fecha o quadro (o hub precisa reabrir para a proxima)
 claimBtn.Activated:Connect(function()
-    if WORLD.quest and WORLD.quest.cur >= WORLD.quest.max then
+    local i = claimable()
+    if i then
+        local a = table.remove(WORLD.active, i)
         WORLD.completed += 1
-        WORLD.quest = nil
+        addXp(a.offer.xp)
     end
     qFrame.Visible = false
     refreshQuestLabel()
 end)
+refreshQuestLabel()
 
--- Botao Attack: precisa da arma na mao e de um mob a ate 8 studs (validacao "do servidor")
+-- Outro jogador parado perto de um Slime (mob "disputado": o hub nao deve roubar)
+local otherPlayer = Instance.new("Player")
+otherPlayer.Name = "OutroJogador"
+otherPlayer.Parent = Players
+local otherChar = Instance.new("Model")
+otherChar.Name = "OutroJogador"
+newPart("HumanoidRootPart", Vector3.new(30, 3, 95), otherChar)
+local oh = Instance.new("Humanoid"); oh.Parent = otherChar
+otherChar.Parent = workspace
+otherPlayer.Character = otherChar
+INST[Players].extra.GetPlayerFromCharacter = function(_, m)
+    if m == LocalPlayer.Character then return LocalPlayer end
+    if m == otherChar then return otherPlayer end
+    return nil
+end
+INST[Players].extra.GetPlayers = function() return { LocalPlayer, otherPlayer } end
+WORLD.contestedMob = spawnMob("Slime", Vector3.new(30, 3, 100))
+WORLD.contestedHits = 0
+
+-- Botao Attack: precisa da arma na mao, de um mob a ate 8 studs e respeita o cooldown do "servidor"
+SIM.attackCooldown = 0.2
 attackBtn.Activated:Connect(function()
     SIM.attackPresses = (SIM.attackPresses or 0) + 1
     if SIM.buttonBroken then return end
     if spear.Parent ~= char then SIM.attackWithoutWeapon = (SIM.attackWithoutWeapon or 0) + 1 return end
+    if SIM.lastAccepted and SIM.time - SIM.lastAccepted < SIM.attackCooldown then
+        SIM.attackRejected = (SIM.attackRejected or 0) + 1 -- rapido demais: o servidor ignora (nao enfileira)
+        return
+    end
     local best, bestD = nil, 8 -- acerta so o mob mais perto (golpe de alvo unico)
     for m in pairs(WORLD.mobs) do
         local mr = m:FindFirstChild("HumanoidRootPart")
@@ -146,26 +218,54 @@ attackBtn.Activated:Connect(function()
             best, bestD = m, (mr.Position - root.Position).Magnitude
         end
     end
-    for m, kind in pairs(WORLD.mobs) do
+    if not best then SIM.attackMiss = (SIM.attackMiss or 0) + 1 return end
+    SIM.lastAccepted = SIM.time
+    local kind = WORLD.mobs[best]
+    local mr = best:FindFirstChild("HumanoidRootPart")
+    local h = best:FindFirstChildOfClass("Humanoid")
+    if best == WORLD.contestedMob then WORLD.contestedHits += 1 end
+    h.Health = math.max(0, h.Health - (SIM.dmgPerHit or 10))
+    if h.Health <= 0 then
+        WORLD.mobs[best] = nil
+        WORLD.kills += 1
+        WORLD.killsByKind[kind] = (WORLD.killsByKind[kind] or 0) + 1
+        addXp(10)
+        for _, a in ipairs(WORLD.active) do
+            if a.offer.mob == kind and a.cur < a.offer.max then a.cur += 1 end
+        end
+        refreshQuestLabel()
+        local pos = mr.Position
+        local contested = best == WORLD.contestedMob
+        task.delay(5, function()
+            best:Destroy()
+            local m2 = spawnMob(kind, pos + Vector3.new(6, 0, 0))
+            if contested then WORLD.contestedMob = m2 end
+        end)
+    end
+end)
+WORLD.killsByKind = {}
+SIM.render3d = true
+INST[service("RunService")].extra.Set3dRenderingEnabled = function(_, v) SIM.render3d = v end
+
+-- Mobs batem em quem esta perto e no mesmo nivel (alcance 6 na horizontal, 4 na vertical); vida regenera.
+SIM.mobDps, SIM.damageTaken = 6, 0
+local function worldStep(dt)
+    if hum.Health <= 0 then return end
+    local hit = false
+    for m in pairs(WORLD.mobs) do
         local mr = m:FindFirstChild("HumanoidRootPart")
-        local h = m:FindFirstChildOfClass("Humanoid")
-        if m == best then
-            h.Health = math.max(0, h.Health - 10)
-            if h.Health <= 0 then
-                WORLD.mobs[m] = nil
-                WORLD.kills += 1
-                if WORLD.quest and kind == "Slime" and WORLD.quest.cur < WORLD.quest.max then
-                    WORLD.quest.cur += 1
-                    refreshQuestLabel()
-                end
-                local pos = mr.Position
-                task.delay(5, function() m:Destroy(); spawnMob(kind, pos + Vector3.new(6, 0, 0)) end)
-            end
-            return
+        if mr then
+            local dx, dz = mr.Position.X - root.Position.X, mr.Position.Z - root.Position.Z
+            if math.sqrt(dx * dx + dz * dz) < 6 and math.abs(mr.Position.Y - root.Position.Y) < 4 then hit = true end
         end
     end
-    SIM.attackMiss = (SIM.attackMiss or 0) + 1
-end)
+    if hit then
+        hum.Health = math.max(1, hum.Health - SIM.mobDps * dt)
+        SIM.damageTaken += SIM.mobDps * dt
+    else
+        hum.Health = math.min(hum.MaxHealth, hum.Health + 2 * dt)
+    end
+end
 
 local function runSim(seconds)
     local dt = 1 / 30
@@ -173,6 +273,7 @@ local function runSim(seconds)
     local heartbeat = service("RunService").Heartbeat
     while SIM.time < stop do
         SIM.time += dt
+        if not SIM.freezeWorld then worldStep(dt) end
         heartbeat:Fire(dt)
         local ready, rest = {}, {}
         for _, th in ipairs(SIM.threads) do
