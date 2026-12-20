@@ -24,6 +24,16 @@ Não tem `loadstring` nem link externo: você copia e cola o arquivo no executor
 | End | Descarrega o script (para tudo e remove a janela) |
 | RightControl | Esconde / mostra a janela |
 
+### Opção com loadstring (link)
+
+Se preferir uma linha só no executor, use:
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Pedroparis-game/ascendia-online-autofarm/main/src/AscendiaAutofarm.lua"))()
+```
+
+Isso **só funciona se o repositório for público**. Em repositório privado o GitHub pede token e o `HttpGet` recebe 404. Colar o arquivo inteiro funciona sempre e não depende de internet nem do GitHub.
+
 ## O que o script faz
 
 - Acha mobs **em tempo de execução** (Models com `Humanoid` vivos que não são jogadores). Não depende de nomes inventados.
